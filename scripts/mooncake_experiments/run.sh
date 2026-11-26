@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$script_dir/../.." && pwd)
+source "${CONFIG_FILE:-$script_dir/config.sh}"
+prepare_only=0
+case "${1:-}" in
+  --prepare-only) prepare_only=1 ;;
+  --help|-h)
+    echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only]'
+    echo 'Edit config.sh, or override settings with environment variables.'
+    echo 'Example: MODE=pd PREFILL_GPUS=1,2 DECODE_GPUS=3 bash scripts/mooncake_experiments/run.sh'
+    exit 0 ;;
+  '') ;;
+  *) echo "Unknown argument: $1" >&2; exit 2 ;;
+esac
+
+if [[ -z "$TRACE_PATH" ]]; then
+  workspace=$(dirname -- "$repo")
+  candidates=(
+    "$workspace/Mooncake/FAST25-release/traces/synthetic_trace.jsonl"
+    "$workspace/mooncake/FAST25-release/traces/synthetic_trace.jsonl"
+    "$workspace/vllm-study-v0.11/dataset/synthetic_trace.jsonl"
+    "$workspace/vllm-study-v0.11/dataset/mooncake_synthetic_filtered.jsonl"
+    "$repo/dataset/synthetic_trace.jsonl"
+  )
+  for candidate in "${candidates[@]}"; do
+    if [[ -f "$candidate" ]]; then TRACE_PATH=$candidate; break; fi
+  done
+fi
+if [[ ! -f "$TRACE_PATH" ]]; then
+  echo 'Synthetic trace not found. Set TRACE_PATH to its host JSONL path.' >&2
+  find "$(dirname -- "$repo")" -maxdepth 5 -type f \
+    -iname '*synthetic*.jsonl' -print 2>/dev/null >&2 || true
+  exit 2
+fi
+
+export TRACE_PATH
+export SOURCE_COMMIT
+SOURCE_COMMIT=$(git -C "$repo" rev-parse HEAD)
+export RUN_DIR="$RESULT_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-$MODE-$$"
+variables=(MODE SINGLE_GPU PREFILL_GPUS DECODE_GPUS CONTAINER CONTAINER_REPO
+  MODEL SERVED_MODEL TRACE_PATH NUM_REQUESTS TRACE_OFFSET HASH_BLOCK_TOKENS
+  TIMESTAMP_MULTIPLIER TIME_SCALE ARRIVAL_MODE REQUEST_RATE MAX_CONCURRENCY
+  OUTPUT_TOKENS OVERLONG_POLICY SEED MAX_MODEL_LEN KV_CACHE_GIB
+  GPU_MEMORY_UTILIZATION MAX_NUM_SEQS MAX_BATCHED_TOKENS GPU_BUSY_MIB
+  STORE_SEGMENT_SIZE STORE_BUFFER_SIZE STORE_PROTOCOL STORE_DEVICE PD_PROTOCOL
+  HOST_IP MASTER_PORT API_BASE_PORT KV_BASE_PORT BOOTSTRAP_BASE_PORT
+  STARTUP_TIMEOUT REQUEST_TIMEOUT BENCHMARK_TIMEOUT MONITOR_INTERVAL RESULT_ROOT
+  SOURCE_COMMIT RUN_DIR)
+docker_env=()
+for name in "${variables[@]}"; do docker_env+=(--env "$name"); done
+
+docker inspect "$CONTAINER" >/dev/null
+if [[ $(docker inspect -f '{{.State.Running}}' "$CONTAINER") != true ]]; then
+  docker start "$CONTAINER" >/dev/null
+fi
+runner="$CONTAINER_REPO/scripts/mooncake_experiments/runner.py"
+docker exec "$CONTAINER" test -r "$runner" || {
+  echo "Sync scripts/mooncake_experiments into the host repository first: $runner" >&2
+  exit 2
+}
+echo "Trace: $TRACE_PATH"
+echo "Container: $CONTAINER; results: $RUN_DIR"
+
+# A streamed, bounded selection avoids copying or mounting the entire trace.
+# UV uses the interpreter already backing this container's vllm executable.
+docker exec -i -w /tmp "${docker_env[@]}" "$CONTAINER" \
+  uv run --no-project --offline --no-python-downloads --python /usr/bin/python3 \
+  python -u -B "$runner" prepare < "$TRACE_PATH"
+if [[ $prepare_only == 1 ]]; then exit 0; fi
+
+# Docker does not forward Ctrl-C reliably to exec children. Signal only this
+# run's supervisor; its SIGTERM handler cleans up its own process groups.
+stop_run() {
+  docker exec "$CONTAINER" sh -c '
+    if [ -r "$1/runner.pid" ]; then
+      read -r pid < "$1/runner.pid"
+      if [ -r "/proc/$pid/cmdline" ] &&
+         tr "\000" " " < "/proc/$pid/cmdline" | grep -F -- "$2" >/dev/null &&
+         tr "\000" "\n" < "/proc/$pid/environ" |
+           grep -Fx -- "RUN_DIR=$1" >/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+      fi
+    fi' sh "$RUN_DIR" "$runner" || true
+}
+trap 'stop_run; exit 130' INT
+trap 'stop_run; exit 143' TERM
+docker exec -w /tmp "${docker_env[@]}" "$CONTAINER" \
+  uv run --no-project --offline --no-python-downloads --python /usr/bin/python3 \
+  python -u -B "$runner" run &
+exec_pid=$!
+status=0
+wait "$exec_pid" || status=$?
+trap - INT TERM
+exit "$status"

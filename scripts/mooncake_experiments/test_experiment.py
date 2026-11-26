@@ -1,0 +1,346 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only checks for trace fidelity, routing, cancellation and failure handling."""
+
+import asyncio
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from runner import (
+    connector_config,
+    engine_plan,
+    pd_completion,
+    replay,
+    settings,
+    store_counters,
+    stream_completion,
+)
+from trace_utils import TokenBuilder, scheduled_offsets, select_rows, validate_row
+
+
+def row(length=1024, timestamp=1000, hashes=None, output=12):
+    return {
+        "timestamp": timestamp,
+        "input_length": length,
+        "output_length": output,
+        "hash_ids": hashes if hashes is not None else [11, 12],
+    }
+
+
+class TraceTests(unittest.TestCase):
+    def test_shared_prefix_and_partial_last_block(self):
+        builder = TokenBuilder(range(100), special_ids=(0, 1))
+        short = builder.prompt(row(length=513))
+        long = builder.prompt(row())
+        different = builder.prompt(row(hashes=[11, 99]))
+        self.assertEqual(short, long[:513])
+        self.assertEqual(long[:512], different[:512])
+        self.assertNotEqual(long[512:], different[512:])
+        self.assertFalse(set(long) & {0, 1})
+
+    def test_reproducible_across_python_hash_seeds(self):
+        code = (
+            "from trace_utils import TokenBuilder; import json; "
+            "print(json.dumps(TokenBuilder(range(100)).prompt("
+            "{'input_length':8,'hash_ids':[123]})))"
+        )
+        results = [
+            subprocess.check_output(
+                [sys.executable, "-c", code],
+                cwd=Path(__file__).parent,
+                env={**os.environ, "PYTHONHASHSEED": seed},
+                text=True,
+            )
+            for seed in ("1", "99")
+        ]
+        self.assertEqual(results[0], results[1])
+
+    def test_lru_eviction_does_not_change_tokens(self):
+        builder = TokenBuilder(range(100), cache_blocks=1)
+        first = builder.block(1)
+        builder.block(2)
+        self.assertEqual(first, builder.block(1))
+
+    def test_jsonl_bom_offset_skip_and_exact_lengths(self):
+        data = [
+            row(timestamp=1000),
+            row(length=4096, hashes=list(range(8)), timestamp=2000),
+            row(length=513, timestamp=3000),
+        ]
+        stream = io.StringIO("\ufeff" + "\n\n".join(json.dumps(r) for r in data))
+        selected, stats = select_rows(stream, count=2, offset=1, max_model_len=2048)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["input_length"], 513)
+        self.assertEqual(stats["overlong_skipped"], 1)
+        self.assertEqual(stats["offset_skipped"], 1)
+
+    def test_reject_inconsistent_hash_count(self):
+        with self.assertRaisesRegex(ValueError, "requires 2 hash_ids"):
+            validate_row(row(hashes=[1]))
+
+    def test_output_override_affects_context_limit(self):
+        selected, _ = select_rows(
+            io.StringIO(json.dumps(row())), count=1, max_model_len=1030, output_tokens=4
+        )
+        self.assertEqual(selected[0]["output_length"], 12)
+        self.assertEqual(selected[0]["effective_output_length"], 4)
+
+    def test_context_error_and_no_silent_truncation(self):
+        with self.assertRaisesRegex(ValueError, "exceeds MAX_MODEL_LEN"):
+            select_rows(
+                io.StringIO(json.dumps(row())),
+                count=1,
+                max_model_len=1024,
+                overlong="error",
+            )
+
+    def test_reject_decreasing_or_nonfinite_timestamps(self):
+        for data in (
+            [row(timestamp=2), row(timestamp=1)],
+            [row(timestamp=float("nan"))],
+        ):
+            with self.assertRaises(ValueError):
+                select_rows(
+                    io.StringIO("\n".join(json.dumps(r) for r in data)), count=3
+                )
+
+    def test_arrival_offsets_are_relative_ms_and_configurable(self):
+        rows = [row(timestamp=5000), row(timestamp=7000)]
+        self.assertEqual(scheduled_offsets(rows), [0, 2])
+        self.assertEqual(scheduled_offsets(rows, time_scale=0.1), [0, 0.2])
+        self.assertEqual(
+            scheduled_offsets(rows, mode="rate", request_rate=4), [0, 0.25]
+        )
+
+
+class PlanTests(unittest.TestCase):
+    def test_2p1d_routes_have_unique_ports_and_child_roles(self):
+        cfg = settings({"MODE": "pd", "PREFILL_GPUS": "1,2", "DECODE_GPUS": "3"})
+        engines, ports = engine_plan(cfg)
+        self.assertEqual([e["role"] for e in engines], ["prefill", "prefill", "decode"])
+        self.assertEqual(len(ports), len(set(ports)))
+        for engine in engines:
+            connector = connector_config(cfg, engine)
+            children = connector["kv_connector_extra_config"]["connectors"]
+            self.assertEqual(children[0]["kv_connector"], "MooncakeConnector")
+            self.assertEqual(children[1]["kv_connector"], "MooncakeStoreConnector")
+            self.assertNotEqual(children[0]["kv_port"], children[1]["kv_port"])
+            self.assertEqual(
+                children[1]["kv_role"],
+                "kv_both" if engine["role"] == "prefill" else "kv_consumer",
+            )
+
+    def test_reject_gpu_overlap_including_leading_zero(self):
+        with self.assertRaisesRegex(ValueError, "different GPU"):
+            engine_plan(
+                settings({"MODE": "pd", "PREFILL_GPUS": "01", "DECODE_GPUS": "1"})
+            )
+
+    def test_reject_port_overlap(self):
+        with self.assertRaisesRegex(ValueError, "Port ranges overlap"):
+            engine_plan(settings({"MASTER_PORT": "18080"}))
+
+    def test_reject_invalid_numeric_configuration(self):
+        for env in (
+            {"TIME_SCALE": "nan"},
+            {"REQUEST_RATE": "0"},
+            {"NUM_REQUESTS": "0"},
+            {"GPU_MEMORY_UTILIZATION": "1.5"},
+        ):
+            with self.assertRaises(ValueError):
+                settings(env)
+
+    def test_store_counter_parser_excludes_histograms(self):
+        metric = (
+            "vllm:mooncake_store_operation_bytes_total{"
+            'operation="save_put",status="ok"}'
+        )
+        counters = store_counters(
+            f"{metric} 1024\n# comment\n"
+            "vllm:mooncake_store_operation_time_seconds_sum{} 1\n"
+        )
+        self.assertEqual(counters, {metric: 1024})
+
+    def test_prepare_cli_persists_the_exact_selected_trace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory) / "prepared"
+            process = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("runner.py")), "prepare"],
+                input=json.dumps(row()),
+                text=True,
+                capture_output=True,
+                env={**os.environ, "RUN_DIR": str(run), "NUM_REQUESTS": "1"},
+            )
+            self.assertEqual(process.returncode, 0, process.stderr)
+            selected = json.loads((run / "selected_trace.jsonl").read_text())
+            self.assertEqual(selected["hash_ids"], [11, 12])
+            self.assertEqual(selected["input_length"], 1024)
+            self.assertEqual(selected["effective_output_length"], 12)
+            self.assertTrue((run / "plan.json").is_file())
+
+
+class Response:
+    def __init__(self, status=200, delay=0, usage=True):
+        self.status_code, self.delay, self.include_usage = status, delay, usage
+        self.text = "prefill failed"
+        self.cancelled = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def aread(self):
+        return b"backend failed"
+
+    def json(self):
+        return {}
+
+    async def aiter_lines(self):
+        try:
+            await asyncio.sleep(self.delay)
+            yield 'data: {"choices":[{"text":"ok"}]}'
+            if self.include_usage:
+                yield (
+                    'data: {"choices":[],"usage":'
+                    '{"prompt_tokens":2,"completion_tokens":1}}'
+                )
+            yield "data: [DONE]"
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
+class Client:
+    def __init__(self, response, prefill_status=200):
+        self.response, self.prefill_status = response, prefill_status
+        self.calls = []
+
+    def stream(self, method, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return self.response
+
+    async def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        await asyncio.sleep(0.01)
+        return Response(status=self.prefill_status)
+
+
+class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_usage_and_backend_error(self):
+        engine = {"name": "test", "port": 1}
+        result = await stream_completion(Client(Response()), engine, {}, {})
+        self.assertEqual(result["text"], "ok")
+        self.assertEqual(result["usage"]["completion_tokens"], 1)
+        with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+            await stream_completion(Client(Response(status=500)), engine, {}, {})
+        with self.assertRaisesRegex(RuntimeError, "without usage"):
+            await stream_completion(Client(Response(usage=False)), engine, {}, {})
+
+    async def test_pd_transfer_ids_and_error_cancellation(self):
+        prefill = {"name": "p", "port": 1, "bootstrap_port": 3, "engine_id": "engine-p"}
+        decode = {"name": "d", "port": 2}
+        client = Client(Response())
+        body = {
+            "stream": True,
+            "max_tokens": 9,
+            "min_tokens": 9,
+            "stream_options": {"include_usage": True},
+        }
+        await pd_completion(client, prefill, decode, body, "request-1")
+        p_body, d_body = [call[1]["json"] for call in client.calls]
+        self.assertEqual(p_body["max_tokens"], 1)
+        self.assertNotIn("stream_options", p_body)
+        self.assertEqual(d_body["max_tokens"], 9)
+        self.assertEqual(
+            p_body["kv_transfer_params"]["transfer_id"],
+            d_body["kv_transfer_params"]["transfer_id"],
+        )
+        slow = Response(delay=10)
+        with self.assertRaisesRegex(RuntimeError, "Prefill HTTP 500"):
+            await pd_completion(
+                Client(slow, prefill_status=500), prefill, decode, body, "bad"
+            )
+        self.assertTrue(slow.cancelled)
+
+    async def test_backpressure_lag_and_token_count_validation(self):
+        class Supervisor:
+            def check(self):
+                pass
+
+        cfg = settings(
+            {"ARRIVAL_MODE": "rate", "REQUEST_RATE": "1000", "MAX_CONCURRENCY": "1"}
+        )
+        rows = [
+            {"source_line": i + 1, "input_length": 2, "effective_output_length": 1}
+            for i in range(2)
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            summary = await replay(
+                Client(Response(delay=0.04)),
+                cfg,
+                [{"name": "single0", "port": 1, "role": "single"}],
+                rows,
+                [[1, 2], [1, 2]],
+                run,
+                Supervisor(),
+            )
+            self.assertEqual(summary["successful"], 2)
+            results = [
+                json.loads(line)
+                for line in (run / "requests.jsonl").read_text().splitlines()
+            ]
+            self.assertGreater(results[1]["dispatch_lag_seconds"], 0.02)
+            rows[0]["input_length"] = 3
+            summary = await replay(
+                Client(Response()),
+                cfg,
+                [{"name": "single0", "port": 1, "role": "single"}],
+                rows[:1],
+                [[1, 2, 3]],
+                run,
+                Supervisor(),
+            )
+            self.assertEqual(summary["failed"], 1)
+
+    async def test_benchmark_timeout_cancels_requests_and_keeps_summary(self):
+        class Supervisor:
+            def check(self):
+                pass
+
+        cfg = settings({"BENCHMARK_TIMEOUT": "0.03"})
+        rows = [
+            {
+                "source_line": 1,
+                "input_length": 2,
+                "effective_output_length": 1,
+                "timestamp": 0,
+            }
+        ]
+        slow = Response(delay=10)
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            summary = await replay(
+                Client(slow),
+                cfg,
+                [{"name": "single0", "port": 1, "role": "single"}],
+                rows,
+                [[1, 2]],
+                run,
+                Supervisor(),
+            )
+            self.assertTrue(summary["benchmark_timed_out"])
+            self.assertEqual(summary["failed"], 1)
+            self.assertTrue(slow.cancelled)
+            self.assertTrue((run / "summary.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

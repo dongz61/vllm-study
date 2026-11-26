@@ -1,0 +1,48 @@
+# Configuration for run.sh. Environment variables override these defaults.
+# One GPU per vLLM instance. MODE=pd uses MultiConnector for P/D + Store.
+export MODE=${MODE:-single}                         # single | pd
+export SINGLE_GPU=${SINGLE_GPU:-1}
+export PREFILL_GPUS=${PREFILL_GPUS:-1}               # e.g. 1,2
+export DECODE_GPUS=${DECODE_GPUS:-2}                 # e.g. 3 -> 2P:1D
+export CONTAINER=${CONTAINER:-vllm-mooncake-v024}
+export CONTAINER_REPO=${CONTAINER_REPO:-/workspace/vllm-study}
+export MODEL=${MODEL:-/models/Qwen3-8B}
+export SERVED_MODEL=${SERVED_MODEL:-qwen3-8b}
+
+# Host path, not a container path. Empty = discover an existing synthetic trace.
+# Prefer synthetic_trace.jsonl; filtered traces are a fallback, recorded in logs.
+export TRACE_PATH=${TRACE_PATH:-}
+export NUM_REQUESTS=${NUM_REQUESTS:-20}
+export TRACE_OFFSET=${TRACE_OFFSET:-0}               # requests skipped before selection
+export HASH_BLOCK_TOKENS=${HASH_BLOCK_TOKENS:-512}
+export TIMESTAMP_MULTIPLIER=${TIMESTAMP_MULTIPLIER:-0.001} # trace ms -> seconds
+export TIME_SCALE=${TIME_SCALE:-1}                  # 0.1 = ten times faster
+export ARRIVAL_MODE=${ARRIVAL_MODE:-trace}           # trace | rate
+export REQUEST_RATE=${REQUEST_RATE:-1}              # only for rate mode
+export MAX_CONCURRENCY=${MAX_CONCURRENCY:-2}
+export OUTPUT_TOKENS=${OUTPUT_TOKENS:-0}             # 0 = use trace output_length
+export OVERLONG_POLICY=${OVERLONG_POLICY:-skip}     # skip | error; never truncate
+export SEED=${SEED:-42}
+
+export MAX_MODEL_LEN=${MAX_MODEL_LEN:-32768}
+export KV_CACHE_GIB=${KV_CACHE_GIB:-8}               # per GPU
+export GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.5}
+export MAX_NUM_SEQS=${MAX_NUM_SEQS:-4}
+export MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-2048}
+export GPU_BUSY_MIB=${GPU_BUSY_MIB:-512}             # refuse GPUs already this busy
+export STORE_SEGMENT_SIZE=${STORE_SEGMENT_SIZE:-8GB} # CPU pool per vLLM instance
+export STORE_BUFFER_SIZE=${STORE_BUFFER_SIZE:-256MB}
+export STORE_PROTOCOL=${STORE_PROTOCOL:-rdma}
+export STORE_DEVICE=${STORE_DEVICE:-mlx5_0}
+export PD_PROTOCOL=${PD_PROTOCOL:-rdma}
+export HOST_IP=${HOST_IP:-10.156.112.209}
+
+export MASTER_PORT=${MASTER_PORT:-50061}
+export API_BASE_PORT=${API_BASE_PORT:-18080}
+export KV_BASE_PORT=${KV_BASE_PORT:-21000}
+export BOOTSTRAP_BASE_PORT=${BOOTSTRAP_BASE_PORT:-19080}
+export STARTUP_TIMEOUT=${STARTUP_TIMEOUT:-600}
+export REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-300}
+export BENCHMARK_TIMEOUT=${BENCHMARK_TIMEOUT:-1800}
+export MONITOR_INTERVAL=${MONITOR_INTERVAL:-1}
+export RESULT_ROOT=${RESULT_ROOT:-/results}

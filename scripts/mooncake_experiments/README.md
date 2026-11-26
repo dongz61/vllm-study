@@ -1,0 +1,130 @@
+# Mooncake Store / PD synthetic trace 实验
+
+本目录只增加实验工具，不修改 vLLM 推理实现。适用于已准备的 Linux 宿主机和
+`vllm-mooncake-v024` 容器。宿主机仓库应挂载到 `/workspace/vllm-study`，模型在
+`/models`，结果目录 `/results` 应为可写的持久挂载。
+
+## 一条命令运行
+
+先将本目录同步到服务器上的
+`/data2/liziqian/vllm-workspace/vllm-study/scripts/mooncake_experiments`。
+在服务器宿主机仓库根目录执行：
+
+```bash
+bash scripts/mooncake_experiments/run.sh
+```
+
+默认使用 GPU 1，单实例 `MooncakeStoreConnector`，回放 synthetic trace 的 20 条
+可用请求，按 trace 时间戳发送，最大在途请求数 2。默认先验证 Store 与真实推理
+能否共同工作。退出、出错或 Ctrl-C 时自动停止本次启动的 Master 和 vLLM 进程组；
+原容器及其他进程不受清理逻辑影响。
+
+运行时使用已校准为基线的容器 wheel。本目录脚本通过仓库挂载即时更新；修改
+`vllm/` 下源码不会自动修改 wheel。启动前会比较挂载源码与运行时 Python 文件，
+发现差异则停止，避免误测旧代码。后续对 vLLM 埋点时，需要将改动部署到运行时。
+
+所有可调整变量在 [config.sh](config.sh)。环境变量可覆盖配置，例如：
+
+```bash
+# 指定宿主机上的原始 trace；不用给新容器增加 dataset 挂载。
+TRACE_PATH=/path/to/Mooncake/FAST25-release/traces/synthetic_trace.jsonl \
+  bash scripts/mooncake_experiments/run.sh
+
+# 单实例换 GPU，并扩大请求样本。
+SINGLE_GPU=3 NUM_REQUESTS=100 bash scripts/mooncake_experiments/run.sh
+
+# 1P1D：GPU 1 为 P，GPU 2 为 D；每个实例均使用一张 GPU，TP=1。
+MODE=pd PREFILL_GPUS=1 DECODE_GPUS=2 \
+  bash scripts/mooncake_experiments/run.sh
+
+# 2P1D：GPU 1、2 分别启动一个 P，GPU 3 启动一个 D。
+MODE=pd PREFILL_GPUS=1,2 DECODE_GPUS=3 \
+  bash scripts/mooncake_experiments/run.sh
+
+# 改为固定速率；这会替代 trace 原有的 Poisson 到达时间。
+ARRIVAL_MODE=rate REQUEST_RATE=1 MAX_CONCURRENCY=4 \
+  bash scripts/mooncake_experiments/run.sh
+
+# 只检查 trace、选择样本和生成计划，不启动 Master 或占用 GPU。
+bash scripts/mooncake_experiments/run.sh --prepare-only
+```
+
+`TRACE_PATH` 未指定时，依次查找工作区 Mooncake 仓库中的原始 `synthetic_trace.jsonl`
+及旧工作目录中的已过滤 synthetic 文件。找不到会列出候选路径并停止，不会下载
+其他 trace 或生成替代负载。选中哪个文件始终记录在结果中。
+
+## 回放口径
+
+按照 [Mooncake FAST'25 trace 说明](https://github.com/kvcache-ai/Mooncake/blob/main/FAST25-release/README.md)：
+每行含 `timestamp`、`input_length`、`output_length`、`hash_ids`；时间戳单位毫秒，
+每个 hash ID 对应 512 tokens。trace 不包含原始文本或 token IDs。
+
+本工具依据 hash ID 和固定 seed 确定性生成普通 token IDs，按请求精确截取长度，
+直接提交 token IDs，不进行 decode/re-tokenize。相同 hash 块的 token 序列一致，
+最后一个部分块与完整块共享相同的 token 前缀。生成结果用于回放长度与共享关系，
+不用于评估语言质量。
+
+- 默认 `OUTPUT_TOKENS=0`，保留 trace 输出长度；`ignore_eos` 和 `min_tokens`
+  确保生成目标数量的 tokens。显式覆盖输出长度会记录在配置和 trace 摘要里。
+- 默认 `MAX_MODEL_LEN=32768`，`OVERLONG_POLICY=skip`：跳过输入加输出超过上限的
+  请求并计数，不截断 token 序列。设为 `error` 可在发现超长请求时停止。
+- `TRACE_OFFSET` 按非空请求行跳过，`NUM_REQUESTS` 为之后选取的可用请求数；
+  不打乱、不重复补足样本。达到文件末尾时明确报告实际选择数量。
+- `ARRIVAL_MODE=trace` 按首条选中请求归零，毫秒乘 `0.001`，再乘 `TIME_SCALE`；
+  `TIME_SCALE=0.1` 表示压缩到原时长的十分之一。
+- 并发上限可能使实际发送晚于原计划。逐请求记录 `dispatch_lag_seconds`，用于
+  识别压测客户端背压；不能把这种情况下的回放当作无限制的 open-loop 流量。
+- TTFT 是从请求发出到第一个非空文本流事件的时间，字段为 `ttft_text_seconds`；
+  文本事件不等于单个 token，因此不据此计算逐 token ITL。
+
+## Store 与 PD 路径
+
+`MODE=single` 只启用 `MooncakeStoreConnector`。`MODE=pd` 使用当前版本的
+`MultiConnector`：第一个子 Connector 为 P→D 的 `MooncakeConnector`，第二个为
+共享缓存的 `MooncakeStoreConnector`。P 的 Store 角色为 `kv_both`，D 的为
+`kv_consumer`，与当前版本使用文档保持一致。PD 请求同时发往选中的 P 和 D，
+传递相同 transfer ID，并检查两边的 HTTP 错误。P、D 各自采用轮询路由，路由结果
+保存在逐请求记录里。此工具直接实现回放客户端的路由，不另外启动通用代理服务。
+
+`STORE_PROTOCOL` 和 `PD_PROTOCOL` 分别配置两种传输的协议。`STORE_DEVICE` 只约束
+Store 后端；PD 的 MooncakeConnector 按自身逻辑自动选择设备。各实例有独立端口
+和 bootstrap 配置。模型、Store 内存贡献、KV 显存容量等按实例分配，增加实例时
+也会增加总 CPU/GPU 内存需求。当前只支持同一宿主机，每实例一张 GPU。
+
+## 结果与判断
+
+每次运行创建唯一的 `/results/<UTC时间>-<模式>-<进程号>` 目录。在当前服务器，
+它对应宿主机的 `/data2/liziqian/vllm-workspace/mooncake-results-v024` 下同名目录。
+
+| 文件 | 内容 |
+| --- | --- |
+| `config.json` / `plan.json` | 参数、宿主机源码 commit、实例及实际启动命令 |
+| `selected_trace.jsonl` / `trace_summary.json` | 实际样本、跳过数量、选择数据的 SHA256 |
+| `versions.json` / `prompt_digests.json` | 依赖版本、脚本 SHA256、生成 token 序列摘要 |
+| `runtime_python_diffs.json` | 挂载源码与运行时 Python 文件的比较结果 |
+| `master.log` / `single0.log` / `prefill*.log` / `decode*.log` | 服务日志 |
+| `requests.jsonl` / `summary.json` | 路由、发送延迟、HTTP 错误、用量校验、结果汇总 |
+| `metrics.before.*.prom` / `metrics.after.*.prom` | 各实例 Prometheus 原始指标 |
+| `store_counters.json` | 各实例 Store 操作计数的增量 |
+| `host_metrics.jsonl` | GPU 状态、物理网卡及 IB 端口原始计数的定时采样 |
+| `failure.json` | 提前失败或被中断的原因 |
+
+`PASS` 需要所有选中请求返回正确的输入/输出 token 数，至少观察到成功 Store 写入，
+且已上报的 Store 失败 key 数为零。`PASS` 不要求一定发生 Store 读取；复用验证
+需要另行分析 `load_get` 指标及本地缓存行为。
+
+Store 操作计数是逻辑操作字节，不等于物理网卡字节。网卡采样包含其他业务流量；
+IB 计数按设备原始单位保存，未换算成网络 bytes。默认秒级采样不能识别微突发。
+本机 Store 命中、P/D 传输成功及 RDMA 初始化成功都不等于发生了跨节点网络传输，
+本工具的结果不能直接证明网络拥塞或拥塞导致的服务瓶颈。
+
+## 本地验证
+
+CPU-only 测试覆盖 trace 校验、部分块共享、跨 Python hash seed 的确定性、
+PD 角色/端口规划、流响应错误、P 侧失败传播、任务取消及客户端背压记录。
+
+```bash
+.venv/bin/python -m unittest discover -s scripts/mooncake_experiments -p 'test_*.py' -v
+```
+
+完整 GPU/RDMA 推理需要在服务器执行；本地测试不能替代该项验证。
