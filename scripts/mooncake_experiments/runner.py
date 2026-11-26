@@ -208,29 +208,51 @@ def master_command(cfg):
 
 
 def check_master_options(run):
-    # Check this installed binary, rather than assuming flags from another
-    # Mooncake release. Gflags help normally exits with status 1.
-    result = subprocess.run(
-        ["mooncake_master", "--helpshort"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=15,
-    )
-    (run / "master.help.txt").write_text(result.stdout)
+    # Gflags --helpshort filters by executable/source filename and may omit
+    # valid flags for renamed binaries. Full help is diagnostic only: actual
+    # startup and RPC readiness below determine whether the command works.
+    command = ["mooncake_master", "--helpfull"]
+    error = None
+    try:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        output, returncode = result.stdout, result.returncode
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        returncode = None
+        error = "Master help probe timed out after 15 seconds"
+    (run / "master.help.txt").write_text(output)
     missing = [
         flag
         for flag in ("port", "metrics_port")
-        if not re.search(rf"(?m)^\s*--?{flag}\b", result.stdout)
+        if not re.search(rf"(?m)^\s*--?{flag}\b", output)
     ]
-    if result.returncode not in (0, 1) or missing:
-        raise RuntimeError(
-            f"Master CLI validation failed (exit={result.returncode}, "
-            f"missing flags={missing}); inspect {run / 'master.help.txt'}"
+    report = {
+        "command": command,
+        "exit_code": returncode,
+        "missing_flags_in_help": missing,
+        "diagnostic_only": True,
+        "error": error,
+    }
+    write_json(run / "master.help.check.json", report)
+    if returncode not in (0, 1) or missing:
+        print(
+            f"Master help is inconclusive (exit={returncode}, "
+            f"flags not listed={missing}); continuing to actual startup. "
+            f"Diagnostics: {run / 'master.help.txt'}",
+            flush=True,
         )
+    return report
 
 
 def connector_config(cfg, engine):

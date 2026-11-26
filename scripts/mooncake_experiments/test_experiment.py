@@ -195,7 +195,7 @@ class PlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Port ranges overlap"):
             engine_plan(settings({"MASTER_METRICS_PORT": "50061"}))
 
-    def test_master_help_checks_the_installed_cli_and_accepts_gflags_exit_one(self):
+    def test_master_full_help_accepts_gflags_exit_one(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
             help_output = (
@@ -208,21 +208,43 @@ class PlanTests(unittest.TestCase):
                     1,
                     stdout=help_output,
                 ),
-            ):
-                check_master_options(run)
+            ) as probe:
+                report = check_master_options(run)
+            self.assertEqual(probe.call_args.args[0], ["mooncake_master", "--helpfull"])
+            self.assertEqual(report["missing_flags_in_help"], [])
             self.assertEqual((run / "master.help.txt").read_text(), help_output)
-            with (
-                patch(
-                    "runner.subprocess.run",
-                    return_value=subprocess.CompletedProcess(
-                        [],
-                        1,
-                        stdout=" -port (RPC only)\n",
-                    ),
+
+    def test_incomplete_help_cannot_block_actual_master_startup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            with patch(
+                "runner.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    [],
+                    1,
+                    stdout="No modules matched: use --helpfull for all flags\n",
                 ),
-                self.assertRaisesRegex(RuntimeError, "metrics_port"),
             ):
-                check_master_options(run)
+                report = check_master_options(run)
+            self.assertTrue(report["diagnostic_only"])
+            self.assertEqual(report["missing_flags_in_help"], ["port", "metrics_port"])
+            self.assertTrue((run / "master.help.check.json").is_file())
+
+    def test_master_help_timeout_is_logged_without_blocking_startup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            with patch(
+                "runner.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(
+                    ["mooncake_master", "--helpfull"],
+                    15,
+                    output=b"partial output",
+                ),
+            ):
+                report = check_master_options(run)
+            self.assertIsNone(report["exit_code"])
+            self.assertIn("timed out", report["error"])
+            self.assertEqual((run / "master.help.txt").read_text(), "partial output")
 
     def test_reject_invalid_numeric_configuration(self):
         for env in (

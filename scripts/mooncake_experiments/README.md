@@ -101,8 +101,10 @@ TCP 端口必须在宿主机上
 
 `MASTER_PORT` 只配置 Master RPC；管理/指标 HTTP 服务独立使用
 `MASTER_METRICS_PORT`（默认 19003），通过 `mooncake_master --metrics_port=...`
-传入。启动前会读取已安装二进制的 `--helpshort` 验证相关参数，保存
-`master.help.txt`，避免套用其他版本的命令。无需修改或停止占用原默认 9003 的服务。
+传入。启动前保存已安装二进制的 `--helpfull` 输出到 `master.help.txt`，并保存
+`master.help.check.json`。帮助输出仅用于诊断，不会因未列出参数而阻止启动；以
+实际 Master 启动、RPC 就绪状态和服务日志判断兼容性。gflags 的 `--helpshort`
+会按文件名筛选参数，不能用于完整校验。无需修改或停止占用原默认 9003 的服务。
 
 ## 结果与判断
 
