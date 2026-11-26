@@ -11,11 +11,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from runner import (
+    check_master_options,
     check_tcp_ports,
     connector_config,
     engine_plan,
+    master_command,
     pd_completion,
     replay,
     settings,
@@ -155,7 +158,7 @@ class PlanTests(unittest.TestCase):
     def test_only_actual_tcp_listeners_are_probed(self):
         cfg = settings({"MODE": "pd"})
         engines, ports = engine_plan(cfg)
-        self.assertEqual(set(ports), {50061, 18080, 18081, 19080})
+        self.assertEqual(set(ports), {50061, 19003, 18080, 18081, 19080})
         self.assertNotIn(21000, ports)
         self.assertNotIn(21001, ports)
         self.assertNotIn(19081, ports)
@@ -175,6 +178,51 @@ class PlanTests(unittest.TestCase):
             entry = next(e for e in entries if e["port"] == port)
             self.assertEqual(entry["status"], "unavailable")
             self.assertIn("MASTER_PORT", entry["purpose"])
+
+    def test_master_admin_port_is_checked_and_passed_to_the_binary(self):
+        cfg = settings({"MASTER_PORT": "50161", "MASTER_METRICS_PORT": "19013"})
+        engines, ports = engine_plan(cfg)
+        self.assertIn(19013, ports)
+        self.assertIn("MASTER_METRICS_PORT", tcp_listeners(cfg, engines)[19013])
+        self.assertEqual(
+            master_command(cfg),
+            [
+                "mooncake_master",
+                "--port=50161",
+                "--metrics_port=19013",
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "Port ranges overlap"):
+            engine_plan(settings({"MASTER_METRICS_PORT": "50061"}))
+
+    def test_master_help_checks_the_installed_cli_and_accepts_gflags_exit_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            help_output = (
+                "Flags:\n -port (RPC port) type: int32\n -metrics_port (Admin)\n"
+            )
+            with patch(
+                "runner.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    [],
+                    1,
+                    stdout=help_output,
+                ),
+            ):
+                check_master_options(run)
+            self.assertEqual((run / "master.help.txt").read_text(), help_output)
+            with (
+                patch(
+                    "runner.subprocess.run",
+                    return_value=subprocess.CompletedProcess(
+                        [],
+                        1,
+                        stdout=" -port (RPC only)\n",
+                    ),
+                ),
+                self.assertRaisesRegex(RuntimeError, "metrics_port"),
+            ):
+                check_master_options(run)
 
     def test_reject_invalid_numeric_configuration(self):
         for env in (

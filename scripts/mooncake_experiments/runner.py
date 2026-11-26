@@ -56,6 +56,7 @@ INTEGERS = {
     "MAX_BATCHED_TOKENS": (2048, 1),
     "GPU_BUSY_MIB": (512, 0),
     "MASTER_PORT": (50061, 1),
+    "MASTER_METRICS_PORT": (19003, 1),
     "API_BASE_PORT": (18080, 1),
     "KV_BASE_PORT": (21000, 1),
     "BOOTSTRAP_BASE_PORT": (19080, 1),
@@ -145,7 +146,13 @@ def engine_plan(cfg):
 
 
 def tcp_listeners(cfg, engines):
-    listeners = [(cfg["MASTER_PORT"], "Mooncake Master (MASTER_PORT)")]
+    listeners = [
+        (cfg["MASTER_PORT"], "Mooncake Master RPC (MASTER_PORT)"),
+        (
+            cfg["MASTER_METRICS_PORT"],
+            "Mooncake Master admin/metrics (MASTER_METRICS_PORT)",
+        ),
+    ]
     for engine in engines:
         listeners.append((engine["port"], f"{engine['name']} API (API_BASE_PORT)"))
         if engine["role"] == "prefill":
@@ -189,6 +196,40 @@ def check_tcp_ports(cfg, engines, report_path):
             "The container uses host networking, so host services share these ports. "
             "Change the indicated config variables; no existing service was stopped. "
             f"Full report: {report_path}"
+        )
+
+
+def master_command(cfg):
+    return [
+        "mooncake_master",
+        f"--port={cfg['MASTER_PORT']}",
+        f"--metrics_port={cfg['MASTER_METRICS_PORT']}",
+    ]
+
+
+def check_master_options(run):
+    # Check this installed binary, rather than assuming flags from another
+    # Mooncake release. Gflags help normally exits with status 1.
+    result = subprocess.run(
+        ["mooncake_master", "--helpshort"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    (run / "master.help.txt").write_text(result.stdout)
+    missing = [
+        flag
+        for flag in ("port", "metrics_port")
+        if not re.search(rf"(?m)^\s*--?{flag}\b", result.stdout)
+    ]
+    if result.returncode not in (0, 1) or missing:
+        raise RuntimeError(
+            f"Master CLI validation failed (exit={result.returncode}, "
+            f"missing flags={missing}); inspect {run / 'master.help.txt'}"
         )
 
 
@@ -299,6 +340,7 @@ def prepare(cfg):
         run / "plan.json",
         [{**engine, "command": engine_command(cfg, engine)} for engine in engines],
     )
+    write_json(run / "master_command.json", master_command(cfg))
     print(json.dumps(stats, indent=2), flush=True)
     print("Instances:", [(e["name"], e["gpu"]) for e in engines], flush=True)
     if offsets[-1] >= cfg["BENCHMARK_TIMEOUT"]:
@@ -717,6 +759,7 @@ async def experiment(cfg):
         for line in (run / "selected_trace.jsonl").read_text().splitlines()
     ]
     check_tcp_ports(cfg, engines, run / "ports.json")
+    check_master_options(run)
     gpu_state = gpu_snapshot([e["gpu"] for e in engines])
     write_json(run / "gpus.before.json", gpu_state)
     for gpu in gpu_state:
@@ -798,9 +841,8 @@ async def experiment(cfg):
     monitor = Monitor(run, cfg, [e["gpu"] for e in engines])
     limits = httpx.Limits(max_connections=max(16, cfg["MAX_CONCURRENCY"] * 3))
     try:
-        supervisor.start(
-            "master", ["mooncake_master", f"--port={cfg['MASTER_PORT']}"], env
-        )
+        write_json(run / "master_command.json", master_command(cfg))
+        supervisor.start("master", master_command(cfg), env)
         async with httpx.AsyncClient(
             timeout=cfg["REQUEST_TIMEOUT"], trust_env=False, limits=limits
         ) as client:
