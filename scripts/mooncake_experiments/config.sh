@@ -1,9 +1,9 @@
 # Configuration for run.sh. Environment variables override these defaults.
 # One GPU per vLLM instance. MODE=pd uses MultiConnector for P/D + Store.
 export MODE=${MODE:-single}                         # single | pd
-export SINGLE_GPU=${SINGLE_GPU:-1}
-export PREFILL_GPUS=${PREFILL_GPUS:-1}               # e.g. 1,2
-export DECODE_GPUS=${DECODE_GPUS:-2}                 # e.g. 3 -> 2P:1D
+export SINGLE_GPU=${SINGLE_GPU:-3}
+export PREFILL_GPUS=${PREFILL_GPUS:-3}               # comma-separated instance GPUs
+export DECODE_GPUS=${DECODE_GPUS:-4}                 # current available pair: 3,4
 export CONTAINER=${CONTAINER:-vllm-mooncake-v024}
 export CONTAINER_REPO=${CONTAINER_REPO:-/workspace/vllm-study}
 export MODEL=${MODEL:-/models/Qwen3-8B}
@@ -35,6 +35,7 @@ export STORE_BUFFER_SIZE=${STORE_BUFFER_SIZE:-256MB}
 export STORE_PROTOCOL=${STORE_PROTOCOL:-rdma}
 export STORE_DEVICE=${STORE_DEVICE:-mlx5_0}
 export PD_PROTOCOL=${PD_PROTOCOL:-rdma}
+export MC_TE_FILTERS=${MC_TE_FILTERS:-}              # blank=all; e.g. mlx5_2
 export HOST_IP=${HOST_IP:-10.156.112.209}
 
 export MASTER_PORT=${MASTER_PORT:-50061}

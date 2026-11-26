@@ -6,13 +6,17 @@ repo=$(cd -- "$script_dir/../.." && pwd)
 source "${CONFIG_FILE:-$script_dir/config.sh}"
 # Keep existing user config files compatible with this newly explicit port.
 export MASTER_METRICS_PORT=${MASTER_METRICS_PORT:-19003}
+export MC_TE_FILTERS=${MC_TE_FILTERS:-}
 prepare_only=0
+sync_runtime=0
 case "${1:-}" in
   --prepare-only) prepare_only=1 ;;
+  --sync-runtime) sync_runtime=1 ;;
   --help|-h)
-    echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only]'
+    echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only|--sync-runtime]'
+    echo '--sync-runtime backs up and deploys the MultiConnector Python fix, then runs.'
     echo 'Edit config.sh, or override settings with environment variables.'
-    echo 'Example: MODE=pd PREFILL_GPUS=1,2 DECODE_GPUS=3 bash scripts/mooncake_experiments/run.sh'
+    echo 'Example: MODE=pd PREFILL_GPUS=3 DECODE_GPUS=4 bash scripts/mooncake_experiments/run.sh'
     exit 0 ;;
   '') ;;
   *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -47,7 +51,7 @@ variables=(MODE SINGLE_GPU PREFILL_GPUS DECODE_GPUS CONTAINER CONTAINER_REPO
   TIMESTAMP_MULTIPLIER TIME_SCALE ARRIVAL_MODE REQUEST_RATE MAX_CONCURRENCY
   OUTPUT_TOKENS OVERLONG_POLICY SEED MAX_MODEL_LEN KV_CACHE_GIB
   GPU_MEMORY_UTILIZATION MAX_NUM_SEQS MAX_BATCHED_TOKENS GPU_BUSY_MIB
-  STORE_SEGMENT_SIZE STORE_BUFFER_SIZE STORE_PROTOCOL STORE_DEVICE PD_PROTOCOL
+  STORE_SEGMENT_SIZE STORE_BUFFER_SIZE STORE_PROTOCOL STORE_DEVICE PD_PROTOCOL MC_TE_FILTERS
   HOST_IP MASTER_PORT MASTER_METRICS_PORT API_BASE_PORT KV_BASE_PORT BOOTSTRAP_BASE_PORT
   STARTUP_TIMEOUT REQUEST_TIMEOUT BENCHMARK_TIMEOUT MONITOR_INTERVAL RESULT_ROOT
   SOURCE_COMMIT RUN_DIR)
@@ -65,6 +69,12 @@ docker exec "$CONTAINER" test -r "$runner" || {
 }
 echo "Trace: $TRACE_PATH"
 echo "Container: $CONTAINER; results: $RUN_DIR"
+
+if [[ $sync_runtime == 1 ]]; then
+  docker exec -w /tmp "${docker_env[@]}" "$CONTAINER" \
+    uv run --no-project --offline --no-python-downloads --python /usr/bin/python3 \
+    python -u -B "$runner" sync-runtime
+fi
 
 # A streamed, bounded selection avoids copying or mounting the entire trace.
 # UV uses the interpreter already backing this container's vllm executable.

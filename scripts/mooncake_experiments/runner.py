@@ -25,9 +25,9 @@ from trace_utils import TokenBuilder, percentile, scheduled_offsets, select_rows
 
 STRINGS = {
     "MODE": "single",
-    "SINGLE_GPU": "1",
-    "PREFILL_GPUS": "1",
-    "DECODE_GPUS": "2",
+    "SINGLE_GPU": "3",
+    "PREFILL_GPUS": "3",
+    "DECODE_GPUS": "4",
     "MODEL": "/models/Qwen3-8B",
     "SERVED_MODEL": "qwen3-8b",
     "TRACE_PATH": "",
@@ -38,6 +38,7 @@ STRINGS = {
     "STORE_PROTOCOL": "rdma",
     "STORE_DEVICE": "mlx5_0",
     "PD_PROTOCOL": "rdma",
+    "MC_TE_FILTERS": "",
     "HOST_IP": "10.156.112.209",
     "SOURCE_COMMIT": "unknown",
     "RUN_DIR": "",
@@ -96,6 +97,17 @@ def settings(environ=None):
             raise ValueError(f"{name} must be one of {choices}")
     if cfg["GPU_MEMORY_UTILIZATION"] > 1:
         raise ValueError("GPU_MEMORY_UTILIZATION must be <= 1")
+    if cfg["MC_TE_FILTERS"]:
+        devices = [name.strip() for name in cfg["MC_TE_FILTERS"].split(",")]
+        if any(not re.fullmatch(r"[A-Za-z0-9_.:-]+", name) for name in devices):
+            raise ValueError("MC_TE_FILTERS must be a comma-separated NIC allow-list")
+        if (
+            cfg["STORE_PROTOCOL"] == "rdma"
+            and cfg["STORE_DEVICE"]
+            and cfg["STORE_DEVICE"] not in devices
+        ):
+            raise ValueError("STORE_DEVICE must be included in MC_TE_FILTERS")
+        cfg["MC_TE_FILTERS"] = ",".join(devices)
     return cfg
 
 
@@ -325,6 +337,77 @@ def engine_command(cfg, engine):
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+
+def active_vllm_processes():
+    active = []
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            status = (process / "status").read_text()
+            if re.search(r"(?m)^State:\s+[ZX]", status):
+                continue
+            args = (
+                (process / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            )
+            name = (process / "comm").read_text().strip()
+            is_server = "serve" in args and any(
+                Path(arg).name == "vllm" for arg in args
+            )
+            if (
+                is_server
+                or name.startswith("VLLM::")
+                or any("vllm.entrypoints.openai.api_server" in arg for arg in args)
+            ):
+                active.append(int(process.name))
+        except (OSError, ValueError):
+            continue
+    return active
+
+
+def sync_runtime(cfg):
+    active = active_vllm_processes()
+    if active:
+        raise RuntimeError(
+            f"Cannot update Python files while vLLM is running: {active}"
+        )
+    engines, _ = engine_plan(cfg)
+    for gpu in gpu_snapshot([engine["gpu"] for engine in engines]):
+        if int(gpu["used_mib"]) >= cfg["GPU_BUSY_MIB"]:
+            raise RuntimeError(
+                f"GPU {gpu['index']} is busy; stop the old run before syncing"
+            )
+    runtime = Path(importlib.util.find_spec("vllm").origin).parent
+    relative = Path("distributed/kv_transfer/kv_connector/v1/multi_connector.py")
+    source = Path(cfg["CONTAINER_REPO"]) / "vllm" / relative
+    target = runtime / relative
+    desired, previous = source.read_bytes(), target.read_bytes()
+    if desired == previous:
+        print("MultiConnector runtime already matches mounted source", flush=True)
+        return
+    backup = Path(cfg["RUN_DIR"] + "-runtime-backup")
+    backup.mkdir(parents=True, exist_ok=False)
+    (backup / "multi_connector.py").write_bytes(previous)
+    write_json(
+        backup / "manifest.json",
+        {
+            "source": str(source),
+            "target": str(target),
+            "before_sha256": hashlib.sha256(previous).hexdigest(),
+            "after_sha256": hashlib.sha256(desired).hexdigest(),
+            "scope": "Python metrics dispatch only; native libraries unchanged",
+        },
+    )
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
+        temporary.write(desired)
+        temporary_path = Path(temporary.name)
+    try:
+        os.chmod(temporary_path, target.stat().st_mode & 0o777)
+        os.replace(temporary_path, target)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    if target.read_bytes() != desired:
+        raise RuntimeError("Runtime file verification failed")
+    print(f"Deployed MultiConnector Python fix; original saved in {backup}", flush=True)
 
 
 def prepare(cfg):
@@ -767,6 +850,29 @@ async def snapshot_metrics(client, engines, run, phase):
     return counters
 
 
+def audit_transport_errors(run, engines):
+    pattern = re.compile(
+        r"local protection\s*error|transport retry counter exceeded|all rails failed",
+        re.IGNORECASE,
+    )
+    report = {}
+    for engine in engines:
+        path = run / f"{engine['name']}.log"
+        count, examples = 0, []
+        if path.is_file():
+            with path.open(errors="replace") as file:
+                for line_number, line in enumerate(file, 1):
+                    if pattern.search(line):
+                        count += 1
+                        if len(examples) < 10:
+                            examples.append(
+                                {"line": line_number, "text": line.rstrip()}
+                            )
+        report[engine["name"]] = {"error_lines": count, "examples": examples}
+    write_json(run / "transport_errors.json", report)
+    return sum(entry["error_lines"] for entry in report.values())
+
+
 async def experiment(cfg):
     # The supervisor/tokenizer must not initialize an unselected GPU. Every
     # engine subprocess receives its own physical GPU index below.
@@ -813,6 +919,11 @@ async def experiment(cfg):
     versions["interpreter"] = sys.executable
     runtime = Path(importlib.util.find_spec("vllm").origin).parent
     versions["runtime_vllm_path"] = str(runtime)
+    versions["multi_connector_sha256"] = hashlib.sha256(
+        (
+            runtime / "distributed/kv_transfer/kv_connector/v1/multi_connector.py"
+        ).read_bytes()
+    ).hexdigest()
     versions["wheel_source"] = importlib.metadata.distribution("vllm").read_text(
         "direct_url.json"
     )
@@ -859,6 +970,11 @@ async def experiment(cfg):
         "MOONCAKE_CONFIG_PATH": str(run / "mooncake.json"),
         "VLLM_RPC_BASE_PATH": rpc_dir.name,
     }
+    if cfg["MC_TE_FILTERS"]:
+        env["MC_TE_FILTERS"] = cfg["MC_TE_FILTERS"]
+        print(f"Mooncake NIC allow-list: {cfg['MC_TE_FILTERS']}", flush=True)
+    else:
+        env.pop("MC_TE_FILTERS", None)
     supervisor = Supervisor(run)
     monitor = Monitor(run, cfg, [e["gpu"] for e in engines])
     limits = httpx.Limits(max_connections=max(16, cfg["MAX_CONCURRENCY"] * 3))
@@ -928,6 +1044,7 @@ async def experiment(cfg):
                 for name, counters in after.items()
             }
             write_json(run / "store_counters.json", deltas)
+            summary["transport_error_lines"] = audit_transport_errors(run, engines)
             summary["store_successful_put_bytes"] = sum(
                 value
                 for counters in deltas.values()
@@ -948,6 +1065,7 @@ async def experiment(cfg):
                     summary["failed"] == 0
                     and summary["store_successful_put_bytes"] > 0
                     and summary["store_failed_keys"] == 0
+                    and summary["transport_error_lines"] == 0
                 )
                 else "FAIL"
             )
@@ -958,6 +1076,7 @@ async def experiment(cfg):
                     "Inference or Store validation failed; inspect logs and summary"
                 )
     except BaseException:
+        audit_transport_errors(run, engines)
         supervisor.tail_logs()
         raise
     finally:
@@ -971,11 +1090,13 @@ async def experiment(cfg):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "run", "plan"))
+    parser.add_argument("action", choices=("prepare", "run", "plan", "sync-runtime"))
     args = parser.parse_args()
     cfg = settings()
     if args.action == "prepare":
         prepare(cfg)
+    elif args.action == "sync-runtime":
+        sync_runtime(cfg)
     elif args.action == "plan":
         engines, _ = engine_plan(cfg)
         print(

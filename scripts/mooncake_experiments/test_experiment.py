@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only checks for trace fidelity, routing, cancellation and failure handling."""
 
+import ast
 import asyncio
 import io
 import json
@@ -11,9 +12,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 from runner import (
+    audit_transport_errors,
     check_master_options,
     check_tcp_ports,
     connector_config,
@@ -24,6 +28,7 @@ from runner import (
     settings,
     store_counters,
     stream_completion,
+    sync_runtime,
     tcp_listeners,
 )
 from trace_utils import TokenBuilder, scheduled_offsets, select_rows, validate_row
@@ -125,6 +130,12 @@ class TraceTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
+    def test_defaults_use_only_currently_available_gpus(self):
+        single, _ = engine_plan(settings({}))
+        self.assertEqual([engine["gpu"] for engine in single], ["3"])
+        pd, _ = engine_plan(settings({"MODE": "pd"}))
+        self.assertEqual([engine["gpu"] for engine in pd], ["3", "4"])
+
     def test_2p1d_routes_have_unique_ports_and_child_roles(self):
         cfg = settings({"MODE": "pd", "PREFILL_GPUS": "1,2", "DECODE_GPUS": "3"})
         engines, ports = engine_plan(cfg)
@@ -256,6 +267,12 @@ class PlanTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 settings(env)
 
+    def test_nic_allow_list_is_recorded_and_must_include_store_device(self):
+        cfg = settings({"MC_TE_FILTERS": "mlx5_2, mlx5_3", "STORE_DEVICE": "mlx5_2"})
+        self.assertEqual(cfg["MC_TE_FILTERS"], "mlx5_2,mlx5_3")
+        with self.assertRaisesRegex(ValueError, "STORE_DEVICE must be included"):
+            settings({"MC_TE_FILTERS": "mlx5_2", "STORE_DEVICE": "mlx5_0"})
+
     def test_store_counter_parser_excludes_histograms(self):
         metric = (
             "vllm:mooncake_store_operation_bytes_total{"
@@ -283,6 +300,103 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(selected["input_length"], 1024)
             self.assertEqual(selected["effective_output_length"], 12)
             self.assertTrue((run / "plan.json").is_file())
+
+
+class RuntimeFixTests(unittest.TestCase):
+    def test_transport_errors_are_not_hidden_by_successful_http_responses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            (run / "prefill0.log").write_text(
+                "200 OK\nlocal protectionerror\ntransport retry counter exceeded\n"
+            )
+            engines = [{"name": "prefill0"}, {"name": "decode0"}]
+            self.assertEqual(audit_transport_errors(run, engines), 2)
+            report = json.loads((run / "transport_errors.json").read_text())
+            self.assertEqual(report["prefill0"]["examples"][0]["line"], 2)
+            self.assertEqual(report["decode0"]["error_lines"], 0)
+
+    def test_actual_multi_connector_observer_preserves_store_metrics(self):
+        # Execute the real observer method without importing CUDA-dependent
+        # vLLM modules on a CPU/Windows development machine.
+        source = Path(__file__).parents[2] / (
+            "vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py"
+        )
+        tree = ast.parse(source.read_text())
+        cls = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef)
+            and node.name == "MultiKVConnectorPromMetrics"
+        )
+        observe = next(
+            node
+            for node in cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == "observe"
+        )
+        namespace = {"Any": Any, "logger": MagicMock()}
+        exec(
+            compile(ast.Module(body=[observe], type_ignores=[]), str(source), "exec"),
+            namespace,
+        )
+        store = MagicMock()
+        metrics = SimpleNamespace(_prom_metrics={"MooncakeStoreConnector": store})
+        payload = {
+            "MooncakeConnector": {"data": {"bytes_transferred": [1024]}},
+            "MooncakeStoreConnector": {"data": {"save_put": [{"num_bytes": 2048}]}},
+        }
+        namespace["observe"](metrics, payload, engine_idx=2)
+        store.observe.assert_called_once_with(
+            payload["MooncakeStoreConnector"]["data"], 2
+        )
+        self.assertIn("MooncakeConnector", payload)
+        namespace["observe"](
+            SimpleNamespace(_prom_metrics={}),
+            {"MooncakeConnector": payload["MooncakeConnector"]},
+        )
+
+    def test_runtime_sync_is_backed_up_atomic_and_restricted_to_one_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            relative = Path(
+                "distributed/kv_transfer/kv_connector/v1/multi_connector.py"
+            )
+            runtime, source = root / "runtime/vllm", root / "source/vllm"
+            for base in (runtime, source):
+                (base / relative).parent.mkdir(parents=True)
+            (runtime / relative).write_text("old Python\n")
+            (source / relative).write_text("fixed Python\n")
+            (runtime / "native.so").write_bytes(b"unchanged native library")
+            cfg = settings(
+                {
+                    "CONTAINER_REPO": str(root / "source"),
+                    "RUN_DIR": str(root / "results/run"),
+                }
+            )
+            with (
+                patch("runner.active_vllm_processes", return_value=[]),
+                patch(
+                    "runner.gpu_snapshot",
+                    return_value=[{"index": "1", "used_mib": "0"}],
+                ),
+                patch(
+                    "runner.importlib.util.find_spec",
+                    return_value=SimpleNamespace(
+                        origin=str(runtime / "__init__.py"),
+                    ),
+                ),
+            ):
+                sync_runtime(cfg)
+            self.assertEqual((runtime / relative).read_text(), "fixed Python\n")
+            self.assertEqual(
+                (runtime / "native.so").read_bytes(), b"unchanged native library"
+            )
+            backup = root / "results/run-runtime-backup/multi_connector.py"
+            self.assertEqual(backup.read_text(), "old Python\n")
+            with (
+                patch("runner.active_vllm_processes", return_value=[1234]),
+                self.assertRaisesRegex(RuntimeError, "vLLM is running"),
+            ):
+                sync_runtime(cfg)
 
 
 class Response:
@@ -439,8 +553,9 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(summary["benchmark_timed_out"])
             self.assertEqual(summary["failed"], 1)
-            self.assertTrue(slow.cancelled)
             self.assertTrue((run / "summary.json").is_file())
+            recorded = json.loads((run / "requests.jsonl").read_text())
+            self.assertEqual(recorded["status"], "cancelled")
 
 
 if __name__ == "__main__":

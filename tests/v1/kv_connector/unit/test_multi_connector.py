@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
+    MultiKVConnectorPromMetrics,
     MultiKVConnectorStats,
     MultiKVConnectorWorkerMetadata,
 )
@@ -41,6 +42,29 @@ PROMPTS = [
 ]
 
 SAMPLING_PARAMS = SamplingParams(temperature=0, max_tokens=20)
+
+
+def test_prom_metrics_preserves_supported_child_when_another_has_no_exporter():
+    store_metrics = MagicMock()
+    metrics = object.__new__(MultiKVConnectorPromMetrics)
+    metrics._prom_metrics = {"MooncakeStoreConnector": store_metrics}
+    stats = {
+        "MooncakeConnector": {"data": {"bytes_transferred": [1024]}},
+        "MooncakeStoreConnector": {"data": {"save_put": [{"num_bytes": 2048}]}},
+    }
+
+    metrics.observe(stats, engine_idx=2)
+
+    store_metrics.observe.assert_called_once_with(
+        stats["MooncakeStoreConnector"]["data"], 2
+    )
+    assert "MooncakeConnector" in stats
+
+
+def test_prom_metrics_all_children_without_exporters_is_valid():
+    metrics = object.__new__(MultiKVConnectorPromMetrics)
+    metrics._prom_metrics = {}
+    metrics.observe({"MooncakeConnector": {"data": {"bytes_transferred": [1024]}}})
 
 
 # Test connector with custom stats for testing MultiConnector

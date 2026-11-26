@@ -1,20 +1,20 @@
 # Mooncake Store / PD synthetic trace 实验
 
-本目录只增加实验工具，不修改 vLLM 推理实现。适用于已准备的 Linux 宿主机和
+本目录保存实验工具，配套的指标兼容修复见下文。适用于已准备的 Linux 宿主机和
 `vllm-mooncake-v024` 容器。宿主机仓库应挂载到 `/workspace/vllm-study`，模型在
 `/models`，结果目录 `/results` 应为可写的持久挂载。
 
 ## 一条命令运行
 
-先将本目录同步到服务器上的
-`/data2/liziqian/vllm-workspace/vllm-study/scripts/mooncake_experiments`。
+本地开发后提交并推送到 `origin/v0.24`，服务器在
+`/data2/liziqian/vllm-workspace/vllm-study` 拉取该分支。
 在服务器宿主机仓库根目录执行：
 
 ```bash
 bash scripts/mooncake_experiments/run.sh
 ```
 
-默认使用 GPU 1，单实例 `MooncakeStoreConnector`，回放 synthetic trace 的 20 条
+默认使用 GPU 3，单实例 `MooncakeStoreConnector`，回放 synthetic trace 的 20 条
 可用请求，按 trace 时间戳发送，最大在途请求数 2。默认先验证 Store 与真实推理
 能否共同工作。退出、出错或 Ctrl-C 时自动停止本次启动的 Master 和 vLLM 进程组；
 原容器及其他进程不受清理逻辑影响。
@@ -22,6 +22,23 @@ bash scripts/mooncake_experiments/run.sh
 运行时使用已校准为基线的容器 wheel。本目录脚本通过仓库挂载即时更新；修改
 `vllm/` 下源码不会自动修改 wheel。启动前会比较挂载源码与运行时 Python 文件，
 发现差异则停止，避免误测旧代码。后续对 vLLM 埋点时，需要将改动部署到运行时。
+
+本实验配套的 v0.24 兼容修复位于
+`vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py`：部分子 Connector
+会产生 transfer stats，但没有实现 Prometheus exporter。原来的强制断言会使 API
+输出处理线程退出。修复只跳过这些子项的 Prometheus 导出，保留 Store 导出和原有
+文本统计。该问题也有[上游报告](https://github.com/vllm-project/vllm/issues/43828)。
+这是基线加本地兼容修复，运行结果记录实际文件 SHA256。
+
+将修复后的源码文件和本目录同步到服务器后，可一条命令备份、部署并运行：
+
+```bash
+bash scripts/mooncake_experiments/run.sh --sync-runtime
+```
+
+只替换容器内的 `multi_connector.py`，原件和哈希记录保存在结果根目录的
+`*-runtime-backup` 目录；不重编译或修改 native 库。检测到容器内还有 vLLM 进程，
+或所选 GPU 已被使用时拒绝同步。以后未改源码时仍可使用原来的运行命令。
 
 所有可调整变量在 [config.sh](config.sh)。环境变量可覆盖配置，例如：
 
@@ -33,12 +50,8 @@ TRACE_PATH=/path/to/Mooncake/FAST25-release/traces/synthetic_trace.jsonl \
 # 单实例换 GPU，并扩大请求样本。
 SINGLE_GPU=3 NUM_REQUESTS=100 bash scripts/mooncake_experiments/run.sh
 
-# 1P1D：GPU 1 为 P，GPU 2 为 D；每个实例均使用一张 GPU，TP=1。
-MODE=pd PREFILL_GPUS=1 DECODE_GPUS=2 \
-  bash scripts/mooncake_experiments/run.sh
-
-# 2P1D：GPU 1、2 分别启动一个 P，GPU 3 启动一个 D。
-MODE=pd PREFILL_GPUS=1,2 DECODE_GPUS=3 \
+# 1P1D：GPU 3 为 P，GPU 4 为 D；每个实例均使用一张 GPU，TP=1。
+MODE=pd PREFILL_GPUS=3 DECODE_GPUS=4 \
   bash scripts/mooncake_experiments/run.sh
 
 # 改为固定速率；这会替代 trace 原有的 Poisson 到达时间。
@@ -48,6 +61,11 @@ ARRIVAL_MODE=rate REQUEST_RATE=1 MAX_CONCURRENCY=4 \
 # 只检查 trace、选择样本和生成计划，不启动 Master 或占用 GPU。
 bash scripts/mooncake_experiments/run.sh --prepare-only
 ```
+
+当前只有 GPU 3、4 可用，支持单实例或 1P1D。脚本也支持 2P1D 等比例，但需要
+至少三张空闲 GPU；目前不要把 GPU 2 加入列表。GPU 4 到所有 RDMA 网卡都是
+跨 NUMA 路径，现有 local protection error 仍需单独验证；指标兼容修复不解决
+这个硬件访问路径问题。上述 PD 命令是待验证配置，不能视为已跑通。
 
 `TRACE_PATH` 未指定时，依次查找工作区 Mooncake 仓库中的原始 `synthetic_trace.jsonl`
 及旧工作目录中的已过滤 synthetic 文件。找不到会列出候选路径并停止，不会下载
@@ -87,7 +105,11 @@ bash scripts/mooncake_experiments/run.sh --prepare-only
 保存在逐请求记录里。此工具直接实现回放客户端的路由，不另外启动通用代理服务。
 
 `STORE_PROTOCOL` 和 `PD_PROTOCOL` 分别配置两种传输的协议。`STORE_DEVICE` 只约束
-Store 后端；PD 的 MooncakeConnector 按自身逻辑自动选择设备。各实例有独立端口
+Store 后端；PD 的 MooncakeConnector 按自身逻辑自动选择设备。
+`MC_TE_FILTERS` 可限制两者发现的网卡（逗号分隔，留空则保留自动发现），所选
+`STORE_DEVICE` 必须包含在允许列表内。此参数通过 Docker 显式透传，不能仅在
+宿主机 export 而未传入容器。应根据 `nvidia-smi topo -m` 选择可访问 GPU 的路径，
+不能将跨 NUMA 的 GPU/NIC 访问故障当作网络拥塞。各实例有独立端口
 和 bootstrap 配置。模型、Store 内存贡献、KV 显存容量等按实例分配，增加实例时
 也会增加总 CPU/GPU 内存需求。当前只支持同一宿主机，每实例一张 GPU。
 
@@ -124,11 +146,15 @@ TCP 端口必须在宿主机上
 | `metrics.before.*.prom` / `metrics.after.*.prom` | 各实例 Prometheus 原始指标 |
 | `store_counters.json` | 各实例 Store 操作计数的增量 |
 | `host_metrics.jsonl` | GPU 状态、物理网卡及 IB 端口原始计数的定时采样 |
+| `transport_errors.json` | RDMA 本地保护错误、重试耗尽等日志行的计数与样例 |
 | `failure.json` | 提前失败或被中断的原因 |
 
 `PASS` 需要所有选中请求返回正确的输入/输出 token 数，至少观察到成功 Store 写入，
 且已上报的 Store 失败 key 数为零。`PASS` 不要求一定发生 Store 读取；复用验证
 需要另行分析 `load_get` 指标及本地缓存行为。
+若服务日志出现 local protection error、transport retry counter exceeded 或
+all rails failed，即使 HTTP 请求均返回 200，也不会报告 `PASS`；计数为日志行数，
+不是去重后的传输失败次数。
 
 Store 操作计数是逻辑操作字节，不等于物理网卡字节。网卡采样包含其他业务流量；
 IB 计数按设备原始单位保存，未换算成网络 bytes。默认秒级采样不能识别微突发。
