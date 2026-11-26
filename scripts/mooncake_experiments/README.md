@@ -91,6 +91,13 @@ Store 后端；PD 的 MooncakeConnector 按自身逻辑自动选择设备。各�
 和 bootstrap 配置。模型、Store 内存贡献、KV 显存容量等按实例分配，增加实例时
 也会增加总 CPU/GPU 内存需求。当前只支持同一宿主机，每实例一张 GPU。
 
+容器使用 host 网络，Master、API 和 P 端 bootstrap 的 TCP 端口必须在宿主机上
+空闲。发生冲突会列出具体端口、用途和应修改的配置变量，并保存 `ports.json`；
+不会停止已有服务。可以覆盖 `MASTER_PORT`、`API_BASE_PORT`、
+`BOOTSTRAP_BASE_PORT` 后重试。`KV_BASE_PORT` 用于 Connector 配置及各 Store 实例
+的 IPC 标识，当前 Mooncake 路径不将其作为 TCP 监听端口探测。每次运行使用独立
+的短 IPC 目录，P/D 各实例也有独立 lookup 路径。
+
 ## 结果与判断
 
 每次运行创建唯一的 `/results/<UTC时间>-<模式>-<进程号>` 目录。在当前服务器，
@@ -102,6 +109,7 @@ Store 后端；PD 的 MooncakeConnector 按自身逻辑自动选择设备。各�
 | `selected_trace.jsonl` / `trace_summary.json` | 实际样本、跳过数量、选择数据的 SHA256 |
 | `versions.json` / `prompt_digests.json` | 依赖版本、脚本 SHA256、生成 token 序列摘要 |
 | `runtime_python_diffs.json` | 挂载源码与运行时 Python 文件的比较结果 |
+| `ports.json` | 实际 TCP 监听端口的启动前检查，含冲突端口和用途 |
 | `master.log` / `single0.log` / `prefill*.log` / `decode*.log` | 服务日志 |
 | `requests.jsonl` / `summary.json` | 路由、发送延迟、HTTP 错误、用量校验、结果汇总 |
 | `metrics.before.*.prom` / `metrics.after.*.prom` | 各实例 Prometheus 原始指标 |

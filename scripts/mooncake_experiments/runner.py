@@ -15,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import suppress
@@ -137,14 +138,58 @@ def engine_plan(cfg):
                 "bootstrap_port": cfg["BOOTSTRAP_BASE_PORT"] + i,
             }
         )
-    ports = [cfg["MASTER_PORT"]]
-    for engine in engines:
-        ports += [engine["port"], engine["kv_port"], engine["kv_port"] + 1]
-        if cfg["MODE"] == "pd":
-            ports.append(engine["bootstrap_port"])
+    ports = list(tcp_listeners(cfg, engines))
     if len(set(ports)) != len(ports) or any(not 0 < p < 65536 for p in ports):
         raise ValueError("Port ranges overlap or exceed 65535")
     return engines, ports
+
+
+def tcp_listeners(cfg, engines):
+    listeners = [(cfg["MASTER_PORT"], "Mooncake Master (MASTER_PORT)")]
+    for engine in engines:
+        listeners.append((engine["port"], f"{engine['name']} API (API_BASE_PORT)"))
+        if engine["role"] == "prefill":
+            listeners.append(
+                (
+                    engine["bootstrap_port"],
+                    f"{engine['name']} bootstrap (BOOTSTRAP_BASE_PORT)",
+                )
+            )
+    ports = [port for port, _ in listeners]
+    if len(set(ports)) != len(ports):
+        raise ValueError("Port ranges overlap")
+    return dict(listeners)
+
+
+def check_tcp_ports(cfg, engines, report_path):
+    report = []
+    for port, purpose in tcp_listeners(cfg, engines).items():
+        entry = {"port": port, "purpose": purpose, "status": "available"}
+        try:
+            with socket.socket() as probe:
+                # Like the actual servers, allow reuse after a closed connection
+                # enters TIME_WAIT; an existing listener still blocks this bind.
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind(("0.0.0.0", port))
+        except OSError as exc:
+            entry.update(status="unavailable", errno=exc.errno, error=str(exc))
+        report.append(entry)
+    write_json(report_path, report)
+    conflicts = [entry for entry in report if entry["status"] != "available"]
+    if conflicts:
+        details = "\n".join(
+            f"  {entry['port']}: {entry['purpose']}: {entry['error']}"
+            for entry in conflicts
+        )
+        raise RuntimeError(
+            f"TCP ports unavailable before service startup:\n{details}\n"
+            "The container uses host networking, so host services share these ports. "
+            "Change the indicated config variables; no existing service was stopped. "
+            f"Full report: {report_path}"
+        )
 
 
 def connector_config(cfg, engine):
@@ -152,6 +197,8 @@ def connector_config(cfg, engine):
         "kv_connector": "MooncakeStoreConnector",
         "kv_role": "kv_both",
         "kv_port": engine["kv_port"] + 1,
+        # Store lookups use an IPC filename, NOT kv_port as a TCP listener.
+        "kv_connector_extra_config": {"lookup_rpc_port": engine["kv_port"] + 1},
     }
     if cfg["MODE"] == "single":
         return store
@@ -664,14 +711,12 @@ async def experiment(cfg):
     from transformers import AutoTokenizer
 
     run = Path(cfg["RUN_DIR"])
-    engines, ports = engine_plan(cfg)
+    engines, _ = engine_plan(cfg)
     rows = [
         json.loads(line)
         for line in (run / "selected_trace.jsonl").read_text().splitlines()
     ]
-    for port in ports:
-        with socket.socket() as probe:
-            probe.bind(("0.0.0.0", port))
+    check_tcp_ports(cfg, engines, run / "ports.json")
     gpu_state = gpu_snapshot([e["gpu"] for e in engines])
     write_json(run / "gpus.before.json", gpu_state)
     for gpu in gpu_state:
@@ -736,6 +781,9 @@ async def experiment(cfg):
         "enable_offload": False,
     }
     write_json(run / "mooncake.json", store)
+    # Keep IPC paths short (Unix socket path limits) and unique per run. The
+    # Store child also has a separate lookup_rpc_port for each instance above.
+    rpc_dir = tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp")
     env = {
         **os.environ,
         "HF_HUB_OFFLINE": "1",
@@ -744,6 +792,7 @@ async def experiment(cfg):
         "VLLM_HOST_IP": cfg["HOST_IP"],
         "MOONCAKE_REQUESTER_LOCAL_HOSTNAME": cfg["HOST_IP"],
         "MOONCAKE_CONFIG_PATH": str(run / "mooncake.json"),
+        "VLLM_RPC_BASE_PATH": rpc_dir.name,
     }
     supervisor = Supervisor(run)
     monitor = Monitor(run, cfg, [e["gpu"] for e in engines])
@@ -848,9 +897,12 @@ async def experiment(cfg):
         supervisor.tail_logs()
         raise
     finally:
-        if monitor.thread.ident is not None:
-            monitor.stop()
-        supervisor.stop()
+        try:
+            if monitor.thread.ident is not None:
+                monitor.stop()
+            supervisor.stop()
+        finally:
+            rpc_dir.cleanup()
 
 
 def main():

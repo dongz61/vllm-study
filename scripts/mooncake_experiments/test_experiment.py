@@ -5,6 +5,7 @@ import asyncio
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from runner import (
+    check_tcp_ports,
     connector_config,
     engine_plan,
     pd_completion,
@@ -19,6 +21,7 @@ from runner import (
     settings,
     store_counters,
     stream_completion,
+    tcp_listeners,
 )
 from trace_utils import TokenBuilder, scheduled_offsets, select_rows, validate_row
 
@@ -131,6 +134,10 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(children[1]["kv_connector"], "MooncakeStoreConnector")
             self.assertNotEqual(children[0]["kv_port"], children[1]["kv_port"])
             self.assertEqual(
+                children[1]["kv_connector_extra_config"]["lookup_rpc_port"],
+                engine["kv_port"] + 1,
+            )
+            self.assertEqual(
                 children[1]["kv_role"],
                 "kv_both" if engine["role"] == "prefill" else "kv_consumer",
             )
@@ -144,6 +151,30 @@ class PlanTests(unittest.TestCase):
     def test_reject_port_overlap(self):
         with self.assertRaisesRegex(ValueError, "Port ranges overlap"):
             engine_plan(settings({"MASTER_PORT": "18080"}))
+
+    def test_only_actual_tcp_listeners_are_probed(self):
+        cfg = settings({"MODE": "pd"})
+        engines, ports = engine_plan(cfg)
+        self.assertEqual(set(ports), {50061, 18080, 18081, 19080})
+        self.assertNotIn(21000, ports)
+        self.assertNotIn(21001, ports)
+        self.assertNotIn(19081, ports)
+        self.assertIn("bootstrap", tcp_listeners(cfg, engines)[19080])
+
+    def test_busy_port_report_identifies_the_purpose(self):
+        with socket.socket() as listener, tempfile.TemporaryDirectory() as directory:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            cfg = settings({"MASTER_PORT": str(port)})
+            engines, _ = engine_plan(cfg)
+            report_path = Path(directory) / "ports.json"
+            with self.assertRaisesRegex(RuntimeError, f"{port}: Mooncake Master"):
+                check_tcp_ports(cfg, engines, report_path)
+            entries = json.loads(report_path.read_text())
+            entry = next(e for e in entries if e["port"] == port)
+            self.assertEqual(entry["status"], "unavailable")
+            self.assertIn("MASTER_PORT", entry["purpose"])
 
     def test_reject_invalid_numeric_configuration(self):
         for env in (
