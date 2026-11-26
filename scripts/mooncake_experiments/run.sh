@@ -9,11 +9,14 @@ export MASTER_METRICS_PORT=${MASTER_METRICS_PORT:-19003}
 export MC_TE_FILTERS=${MC_TE_FILTERS:-}
 prepare_only=0
 sync_runtime=0
+diagnose=0
 case "${1:-}" in
   --prepare-only) prepare_only=1 ;;
   --sync-runtime) sync_runtime=1 ;;
+  --diagnose) diagnose=1 ;;
   --help|-h)
-    echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only|--sync-runtime]'
+    echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only|--sync-runtime|--diagnose [RUN_DIR]]'
+    echo '--diagnose reads compact logs only; it does not load a model or need a trace.'
     echo '--sync-runtime backs up and deploys the MultiConnector Python fix, then runs.'
     echo 'Edit config.sh, or override settings with environment variables.'
     echo 'Example: MODE=pd PREFILL_GPUS=3 DECODE_GPUS=4 bash scripts/mooncake_experiments/run.sh'
@@ -21,6 +24,19 @@ case "${1:-}" in
   '') ;;
   *) echo "Unknown argument: $1" >&2; exit 2 ;;
 esac
+
+if [[ $diagnose == 1 ]]; then
+  docker inspect "$CONTAINER" >/dev/null
+  if [[ $(docker inspect -f '{{.State.Running}}' "$CONTAINER") != true ]]; then
+    docker start "$CONTAINER" >/dev/null
+  fi
+  diagnose_args=(--root "$RESULT_ROOT")
+  if [[ -n "${2:-}" ]]; then diagnose_args+=(--run-dir "$2"); fi
+  docker exec -w /tmp "$CONTAINER" \
+    uv run --no-project --offline --no-python-downloads --python /usr/bin/python3 \
+    python -u -B "$CONTAINER_REPO/scripts/mooncake_experiments/diagnose.py" "${diagnose_args[@]}"
+  exit 0
+fi
 
 if [[ -z "$TRACE_PATH" ]]; then
   workspace=$(dirname -- "$repo")

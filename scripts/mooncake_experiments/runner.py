@@ -21,6 +21,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
+from diagnose import TRANSPORT_ERRORS, log_excerpt
 from trace_utils import TokenBuilder, percentile, scheduled_offsets, select_rows
 
 STRINGS = {
@@ -498,15 +499,8 @@ class Supervisor:
     def tail_logs(self):
         for name, _, log in self.children:
             log.flush()
-            print(f"\n=== {name}.log (last 60 lines) ===", flush=True)
-            print(
-                "\n".join(
-                    (self.run / f"{name}.log")
-                    .read_text(errors="replace")
-                    .splitlines()[-60:]
-                ),
-                flush=True,
-            )
+            print(f"\n=== {name}.log ===", flush=True)
+            print(log_excerpt(self.run / f"{name}.log"), flush=True)
 
 
 def gpu_snapshot(ids):
@@ -796,16 +790,48 @@ async def replay(client, cfg, engines, rows, prompts, run, supervisor):
             asyncio.create_task(send(i, row, prompt))
             for i, (row, prompt) in enumerate(zip(rows, prompts))
         ]
-        timed_out = False
+
+        async def watch_services():
+            offsets = {}
+            while True:
+                supervisor.check()
+                for engine in engines:
+                    path = run / f"{engine['name']}.log"
+                    if not path.is_file():
+                        continue
+                    with path.open(errors="replace") as file:
+                        file.seek(offsets.get(path, 0))
+                        while line := file.readline():
+                            if TRANSPORT_ERRORS.search(line):
+                                raise RuntimeError(
+                                    f"Transport error in {path.name}: "
+                                    f"{line.strip()[:1000]}"
+                                )
+                        offsets[path] = file.tell()
+                await asyncio.sleep(0.5)
+
+        timed_out, fatal_error = False, None
+        batch = asyncio.gather(*tasks)
+        watcher = asyncio.create_task(watch_services())
         try:
-            await asyncio.wait_for(asyncio.gather(*tasks), cfg["BENCHMARK_TIMEOUT"])
-        except asyncio.TimeoutError:
-            timed_out = True
+            done, _ = await asyncio.wait(
+                (batch, watcher),
+                timeout=cfg["BENCHMARK_TIMEOUT"],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                timed_out = True
+            elif watcher in done:
+                fatal_error = str(watcher.exception())
+            else:
+                await batch
         finally:
+            watcher.cancel()
+            batch.cancel()
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(batch, watcher, *tasks, return_exceptions=True)
     ok = [r for r in results if r["status"] == "ok"]
     elapsed = time.perf_counter() - started
     summary = {
@@ -814,6 +840,7 @@ async def replay(client, cfg, engines, rows, prompts, run, supervisor):
         "failed": len(rows) - len(ok),
         "elapsed_seconds": elapsed,
         "benchmark_timed_out": timed_out,
+        "fatal_error": fatal_error,
         "output_tokens_per_second": sum(r["usage"]["completion_tokens"] for r in ok)
         / elapsed,
         "scope": "single host; Store operations are not proof of cross-node traffic",
@@ -851,10 +878,6 @@ async def snapshot_metrics(client, engines, run, phase):
 
 
 def audit_transport_errors(run, engines):
-    pattern = re.compile(
-        r"local protection\s*error|transport retry counter exceeded|all rails failed",
-        re.IGNORECASE,
-    )
     report = {}
     for engine in engines:
         path = run / f"{engine['name']}.log"
@@ -862,7 +885,7 @@ def audit_transport_errors(run, engines):
         if path.is_file():
             with path.open(errors="replace") as file:
                 for line_number, line in enumerate(file, 1):
-                    if pattern.search(line):
+                    if TRANSPORT_ERRORS.search(line):
                         count += 1
                         if len(examples) < 10:
                             examples.append(
@@ -1032,6 +1055,11 @@ async def experiment(cfg):
             before = await snapshot_metrics(client, engines, run, "before")
             monitor.start()
             summary = await replay(client, cfg, engines, rows, prompts, run, supervisor)
+            if summary["fatal_error"]:
+                summary["status"] = "FAIL"
+                summary["transport_error_lines"] = audit_transport_errors(run, engines)
+                write_json(run / "summary.json", summary)
+                raise RuntimeError(summary["fatal_error"])
             # Allow the engine's periodic statistics publisher to expose saves.
             await asyncio.sleep(12)
             supervisor.check()

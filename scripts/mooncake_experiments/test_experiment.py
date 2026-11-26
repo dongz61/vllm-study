@@ -448,6 +448,78 @@ class Client:
 
 
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_transport_failure_stops_pending_requests_before_timeout(self):
+        supervisor = MagicMock()
+        cfg = settings({"BENCHMARK_TIMEOUT": "30"})
+        rows = [
+            {
+                "source_line": 1,
+                "input_length": 2,
+                "effective_output_length": 1,
+                "timestamp": 0,
+            }
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            path = run / "single0.log"
+            path.write_text("200 OK\n")
+
+            async def append_error():
+                await asyncio.sleep(0.05)
+                with path.open("a") as file:
+                    file.write("local protection error\n")
+
+            writer = asyncio.create_task(append_error())
+            summary = await asyncio.wait_for(
+                replay(
+                    Client(Response(delay=10)),
+                    cfg,
+                    [{"name": "single0", "port": 1, "role": "single"}],
+                    rows,
+                    [[1, 2]],
+                    run,
+                    supervisor,
+                ),
+                timeout=5,
+            )
+            await writer
+            self.assertIn("local protection error", summary["fatal_error"])
+            self.assertFalse(summary["benchmark_timed_out"])
+            self.assertEqual(summary["failed"], 1)
+            result = json.loads((run / "requests.jsonl").read_text())
+            self.assertEqual(result["status"], "cancelled")
+
+    async def test_child_exit_stops_replay_and_preserves_cause(self):
+        supervisor = MagicMock()
+        supervisor.check.side_effect = [
+            None,
+            None,
+            RuntimeError("single0 exited with code 1"),
+        ]
+        cfg = settings({"BENCHMARK_TIMEOUT": "30"})
+        rows = [
+            {
+                "source_line": 1,
+                "input_length": 2,
+                "effective_output_length": 1,
+                "timestamp": 0,
+            }
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            summary = await asyncio.wait_for(
+                replay(
+                    Client(Response(delay=10)),
+                    cfg,
+                    [{"name": "single0", "port": 1, "role": "single"}],
+                    rows,
+                    [[1, 2]],
+                    Path(directory),
+                    supervisor,
+                ),
+                timeout=5,
+            )
+            self.assertIn("single0 exited with code 1", summary["fatal_error"])
+
     async def test_stream_usage_and_backend_error(self):
         engine = {"name": "test", "port": 1}
         result = await stream_completion(Client(Response()), engine, {}, {})

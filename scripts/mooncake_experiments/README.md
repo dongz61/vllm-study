@@ -130,6 +130,19 @@ TCP 端口必须在宿主机上
 
 ## 结果与判断
 
+只查看最近一次实际运行的关键错误，无需加载模型或重新压测：
+
+```bash
+bash scripts/mooncake_experiments/run.sh --diagnose
+# 也可指定容器内的结果目录。
+bash scripts/mooncake_experiments/run.sh --diagnose /results/20261126T101347Z-pd-1676528
+```
+
+报告保留首个错误及上下文、请求失败摘要，过滤 Master 的长心跳统计行；完整日志仍保留。
+回放期间每 0.5 秒检查子进程和新增的 RDMA 错误日志，发现 local protection error、
+重试耗尽或 all rails failed 后取消在途请求并结束本次实验，保存失败原因和传输错误记录。
+手动 Ctrl-C 对应的 `SystemExit: 143` 只表示中断退出，应结合更早的组件日志定位原始故障。
+
 每次运行创建唯一的 `/results/<UTC时间>-<模式>-<进程号>` 目录。在当前服务器，
 它对应宿主机的 `/data2/liziqian/vllm-workspace/mooncake-results-v024` 下同名目录。
 
