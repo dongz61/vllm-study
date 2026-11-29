@@ -171,6 +171,9 @@ SINGLE_GPU=3 STORE_DEVICE=mlx5_2 bash scripts/mooncake_experiments/run.sh --prob
 结果目录。首次运行在诊断容器中通过 apt 安装构建依赖，从官方仓库下载固定的 perftest
 `26.07.8`（commit 前缀 `a31f9ea`），编译并检查 CUDA/DMA-BUF 支持。
 构建日志保存在结果目录的 `build.log`，总构建超时默认 1200 秒；后续复用该诊断容器和二进制。
+该版本 `ib_write_bw --help` 即使正常打印帮助也可能返回 1；脚本记录退出码到
+`perftest.help.exit.txt`，同时检查编译宏和帮助中的 CUDA/DMA-BUF 选项。异常退出码或缺失选项
+仍会停止，并明确打印原因。`perftest.config.log` 保存 configure 的详细检测记录。
 原容器的包和进程不由该脚本修改或停止。脚本需要网络访问 apt 源和 GitHub。
 
 依次运行 CPU、GPU peer-memory、GPU DMA-BUF 三组 `ib_write_bw`，默认每组 64 KiB、100 次，

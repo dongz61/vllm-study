@@ -93,7 +93,7 @@ if ! docker exec --env RUN_DIR --env PERFTEST_BUILD_JOBS "$diag" \
   timeout --signal=TERM --kill-after=10s "$PERFTEST_BUILD_TIMEOUT" \
   bash "$CONTAINER_REPO/scripts/mooncake_experiments/perftest_build.sh" \
   > "$host_results/$run_name/build.log" 2>&1; then
-  echo 'Build failed; GPU test was not started'
+  echo 'Perftest preparation/validation failed; GPU test was not started'
   exit 1
 fi
 echo 'Build ready; running bounded CPU, GPU peer-memory and GPU DMA-BUF cases...'
