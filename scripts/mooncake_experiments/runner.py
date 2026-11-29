@@ -40,6 +40,7 @@ STRINGS = {
     "STORE_DEVICE": "mlx5_0",
     "PD_PROTOCOL": "rdma",
     "MC_TE_FILTERS": "",
+    "WITH_NVIDIA_PEERMEM": "",
     "HOST_IP": "10.156.112.209",
     "SOURCE_COMMIT": "unknown",
     "RUN_DIR": "",

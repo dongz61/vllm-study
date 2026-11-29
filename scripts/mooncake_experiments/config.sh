@@ -36,6 +36,7 @@ export STORE_PROTOCOL=${STORE_PROTOCOL:-rdma}
 export STORE_DEVICE=${STORE_DEVICE:-mlx5_0}
 export PD_PROTOCOL=${PD_PROTOCOL:-rdma}
 export MC_TE_FILTERS=${MC_TE_FILTERS:-}              # blank=all; e.g. mlx5_2
+export WITH_NVIDIA_PEERMEM=${WITH_NVIDIA_PEERMEM:-}  # blank=container default; 0=DMA-BUF, 1=peermem
 export HOST_IP=${HOST_IP:-10.156.112.209}
 
 export MASTER_PORT=${MASTER_PORT:-50061}

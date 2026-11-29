@@ -7,6 +7,7 @@ source "${CONFIG_FILE:-$script_dir/config.sh}"
 # Keep existing user config files compatible with this newly explicit port.
 export MASTER_METRICS_PORT=${MASTER_METRICS_PORT:-19003}
 export MC_TE_FILTERS=${MC_TE_FILTERS:-}
+export WITH_NVIDIA_PEERMEM=${WITH_NVIDIA_PEERMEM:-}
 export PROBE_TIMEOUT=${PROBE_TIMEOUT:-90}
 prepare_only=0
 sync_runtime=0
@@ -80,6 +81,10 @@ variables=(MODE SINGLE_GPU PREFILL_GPUS DECODE_GPUS CONTAINER CONTAINER_REPO
   SOURCE_COMMIT RUN_DIR PROBE_TIMEOUT)
 docker_env=()
 for name in "${variables[@]}"; do docker_env+=(--env "$name"); done
+# Empty means inherit the container's environment/native default, not force false.
+if [[ -n "$WITH_NVIDIA_PEERMEM" ]]; then
+  docker_env+=(--env "WITH_NVIDIA_PEERMEM=$WITH_NVIDIA_PEERMEM")
+fi
 
 docker inspect "$CONTAINER" >/dev/null
 if [[ $(docker inspect -f '{{.State.Running}}' "$CONTAINER") != true ]]; then

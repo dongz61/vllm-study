@@ -151,6 +151,14 @@ bash scripts/mooncake_experiments/run.sh --probe-store
 CPU 成功而 GPU 失败，说明无需 vLLM 即可复现 GPU 缓冲区路径故障；两者成功则继续检查
 vLLM 的 KV 分配、注册范围和并发访问。小缓冲区通过不能证明大 KV 缓冲区或跨节点传输正常。
 
+对于 NVIDIA Open 驱动、Linux 5.12 及以上的环境，可以对照显存注册路径：在上述命令前增加
+`WITH_NVIDIA_PEERMEM=0` 强制使用 DMA-BUF，设为 `1` 强制使用依赖 peer-memory 模块的
+`ibv_reg_mr` 路径。硬件、驱动和 RDMA 库仍须支持相应机制；满足版本条件不保证测试成功。
+默认留空，继承容器环境及 Mooncake 自身默认选择；脚本仅在显式非空时传入 Docker。
+该设置也适用于正式 trace 实验，实际值记录在运行配置和 probe 环境记录中。
+这只是每次启动时的环境变量，不修改驱动、不卸载模块。参见
+[Mooncake 官方构建说明](https://kvcache-ai.github.io/Mooncake/getting_started/build.html)。
+
 ### 查看运行结果
 
 只查看最近一次实际运行的关键错误，无需加载模型或重新压测：
