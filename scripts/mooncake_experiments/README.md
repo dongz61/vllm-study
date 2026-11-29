@@ -190,6 +190,17 @@ CPU 基线失败时跳过 GPU 用例。默认端口为 18515–18517，可修改
 
 ### 查看运行结果
 
+原生测试在两张网卡上均表现为 CPU 成功、GPU 本地保护错误时，可在宿主机读取相关 PCIe 路径：
+
+```bash
+sudo env SINGLE_GPU=3 GDR_NICS=mlx5_2,mlx5_3 \
+bash scripts/mooncake_experiments/run.sh --inspect-gdr
+```
+
+此入口只查询选定 GPU、网卡及其上游桥的 ACS/链路/错误状态、GPU BAR1、驱动/固件和
+IOMMU/peer-memory 启动消息；不启动测试或修改 PCI 配置、模块、驱动。使用 sudo 是为了
+读取完整的 PCIe 扩展配置和内核消息。缺少 ACS 输出不等于已确认 ACS 关闭。
+
 只查看最近一次实际运行的关键错误，无需加载模型或重新压测：
 
 ```bash

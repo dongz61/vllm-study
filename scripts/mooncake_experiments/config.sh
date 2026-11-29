@@ -58,3 +58,4 @@ export PERFTEST_IB_PORT=${PERFTEST_IB_PORT:-1}
 export PERFTEST_GID_INDEX=${PERFTEST_GID_INDEX:-}     # empty=perftest default
 export PERFTEST_SIZE=${PERFTEST_SIZE:-65536}
 export PERFTEST_ITERS=${PERFTEST_ITERS:-100}
+export GDR_NICS=${GDR_NICS:-mlx5_2,mlx5_3}          # host PCIe inspection only
