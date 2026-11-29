@@ -7,15 +7,19 @@ source "${CONFIG_FILE:-$script_dir/config.sh}"
 # Keep existing user config files compatible with this newly explicit port.
 export MASTER_METRICS_PORT=${MASTER_METRICS_PORT:-19003}
 export MC_TE_FILTERS=${MC_TE_FILTERS:-}
+export PROBE_TIMEOUT=${PROBE_TIMEOUT:-90}
 prepare_only=0
 sync_runtime=0
 diagnose=0
+probe_store=0
 case "${1:-}" in
   --prepare-only) prepare_only=1 ;;
   --sync-runtime) sync_runtime=1 ;;
   --diagnose) diagnose=1 ;;
+  --probe-store) probe_store=1 ;;
   --help|-h)
-    echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only|--sync-runtime|--diagnose [RUN_DIR]]'
+    echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only|--sync-runtime|--probe-store|--diagnose [RUN_DIR]]'
+    echo '--probe-store tests small CPU/GPU buffers with Store, without a model or trace.'
     echo '--diagnose reads compact logs only; it does not load a model or need a trace.'
     echo '--sync-runtime backs up and deploys the MultiConnector Python fix, then runs.'
     echo 'Edit config.sh, or override settings with environment variables.'
@@ -38,7 +42,7 @@ if [[ $diagnose == 1 ]]; then
   exit 0
 fi
 
-if [[ -z "$TRACE_PATH" ]]; then
+if [[ $probe_store == 0 && -z "$TRACE_PATH" ]]; then
   workspace=$(dirname -- "$repo")
   candidates=(
     "$workspace/Mooncake/FAST25-release/traces/synthetic_trace.jsonl"
@@ -51,7 +55,7 @@ if [[ -z "$TRACE_PATH" ]]; then
     if [[ -f "$candidate" ]]; then TRACE_PATH=$candidate; break; fi
   done
 fi
-if [[ ! -f "$TRACE_PATH" ]]; then
+if [[ $probe_store == 0 && ! -f "$TRACE_PATH" ]]; then
   echo 'Synthetic trace not found. Set TRACE_PATH to its host JSONL path.' >&2
   find "$(dirname -- "$repo")" -maxdepth 5 -type f \
     -iname '*synthetic*.jsonl' -print 2>/dev/null >&2 || true
@@ -62,6 +66,9 @@ export TRACE_PATH
 export SOURCE_COMMIT
 SOURCE_COMMIT=$(git -C "$repo" rev-parse HEAD)
 export RUN_DIR="$RESULT_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-$MODE-$$"
+if [[ $probe_store == 1 ]]; then
+  export RUN_DIR="$RESULT_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-store-probe-$$"
+fi
 variables=(MODE SINGLE_GPU PREFILL_GPUS DECODE_GPUS CONTAINER CONTAINER_REPO
   MODEL SERVED_MODEL TRACE_PATH NUM_REQUESTS TRACE_OFFSET HASH_BLOCK_TOKENS
   TIMESTAMP_MULTIPLIER TIME_SCALE ARRIVAL_MODE REQUEST_RATE MAX_CONCURRENCY
@@ -70,7 +77,7 @@ variables=(MODE SINGLE_GPU PREFILL_GPUS DECODE_GPUS CONTAINER CONTAINER_REPO
   STORE_SEGMENT_SIZE STORE_BUFFER_SIZE STORE_PROTOCOL STORE_DEVICE PD_PROTOCOL MC_TE_FILTERS
   HOST_IP MASTER_PORT MASTER_METRICS_PORT API_BASE_PORT KV_BASE_PORT BOOTSTRAP_BASE_PORT
   STARTUP_TIMEOUT REQUEST_TIMEOUT BENCHMARK_TIMEOUT MONITOR_INTERVAL RESULT_ROOT
-  SOURCE_COMMIT RUN_DIR)
+  SOURCE_COMMIT RUN_DIR PROBE_TIMEOUT)
 docker_env=()
 for name in "${variables[@]}"; do docker_env+=(--env "$name"); done
 
@@ -79,11 +86,14 @@ if [[ $(docker inspect -f '{{.State.Running}}' "$CONTAINER") != true ]]; then
   docker start "$CONTAINER" >/dev/null
 fi
 runner="$CONTAINER_REPO/scripts/mooncake_experiments/runner.py"
+if [[ $probe_store == 1 ]]; then
+  runner="$CONTAINER_REPO/scripts/mooncake_experiments/store_probe.py"
+fi
 docker exec "$CONTAINER" test -r "$runner" || {
   echo "Sync scripts/mooncake_experiments into the host repository first: $runner" >&2
   exit 2
 }
-echo "Trace: $TRACE_PATH"
+if [[ $probe_store == 0 ]]; then echo "Trace: $TRACE_PATH"; fi
 echo "Container: $CONTAINER; results: $RUN_DIR"
 
 if [[ $sync_runtime == 1 ]]; then
@@ -94,9 +104,11 @@ fi
 
 # A streamed, bounded selection avoids copying or mounting the entire trace.
 # UV uses the interpreter already backing this container's vllm executable.
-docker exec -i -w /tmp "${docker_env[@]}" "$CONTAINER" \
-  uv run --no-project --offline --no-python-downloads --python /usr/bin/python3 \
-  python -u -B "$runner" prepare < "$TRACE_PATH"
+if [[ $probe_store == 0 ]]; then
+  docker exec -i -w /tmp "${docker_env[@]}" "$CONTAINER" \
+    uv run --no-project --offline --no-python-downloads --python /usr/bin/python3 \
+    python -u -B "$runner" prepare < "$TRACE_PATH"
+fi
 if [[ $prepare_only == 1 ]]; then exit 0; fi
 
 # Docker does not forward Ctrl-C reliably to exec children. Signal only this

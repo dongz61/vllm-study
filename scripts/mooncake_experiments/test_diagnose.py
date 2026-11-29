@@ -10,6 +10,21 @@ from diagnose import latest_run, log_excerpt, report
 
 
 class DiagnoseTests(unittest.TestCase):
+    def test_probe_results_are_discoverable_and_show_failure_stage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run = root / "20261129T141208Z-store-probe-123"
+            run.mkdir()
+            (run / "probe.log").write_text("local protection error\n")
+            (run / "failure.json").write_text("{}")
+            (run / "probe.progress.json").write_text(
+                '{"stage":"GPU_roundtrip_65536_1_buffers_put"}'
+            )
+            self.assertEqual(latest_run(root), run)
+            text = report(run)
+            self.assertIn("GPU_roundtrip_65536_1_buffers_put", text)
+            self.assertIn("local protection error", text)
+
     def test_latest_run_ignores_backups_and_unstarted_preparations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

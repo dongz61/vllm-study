@@ -18,7 +18,7 @@ ERRORS = re.compile(
     r"out of memory|device-side assert|segmentation fault",
     re.IGNORECASE,
 )
-RUN_NAME = re.compile(r"\d{8}T\d{6}Z-(?:pd|single)-\d+")
+RUN_NAME = re.compile(r"\d{8}T\d{6}Z-(?:pd|single|store-probe)-\d+")
 
 
 def latest_run(root):
@@ -82,7 +82,13 @@ def log_excerpt(path, after=36):
 
 def report(run):
     output = [f"Run directory: {run}"]
-    for name in ("failure.json", "summary.json", "trace_summary.json"):
+    for name in (
+        "failure.json",
+        "summary.json",
+        "probe.progress.json",
+        "probe.environment.json",
+        "trace_summary.json",
+    ):
         path = run / name
         if path.is_file():
             text = path.read_text(errors="replace")
@@ -127,10 +133,17 @@ def report(run):
             json.dumps({"counts": counts, "errors": examples}),
         ]
     logs = sorted(
-        [*run.glob("prefill*.log"), *run.glob("decode*.log"), *run.glob("single*.log")]
+        [
+            *run.glob("prefill*.log"),
+            *run.glob("decode*.log"),
+            *run.glob("single*.log"),
+            *run.glob("probe.log"),
+        ]
     )
     if not logs:
-        output.append("No vLLM logs were generated; check failure.json/startup stage.")
+        output.append(
+            "No component logs were generated; check failure.json/startup stage."
+        )
     for path in [*logs[:4], run / "master.log"]:
         output += [f"=== {path.name} ===", log_excerpt(path)]
     return "\n".join(output)

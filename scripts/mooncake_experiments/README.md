@@ -130,6 +130,29 @@ TCP 端口必须在宿主机上
 
 ## 结果与判断
 
+### 独立检查 CPU/GPU Store 缓冲区
+
+单实例也报 RDMA 本地保护错误时，先用小缓冲区测试隔离 vLLM：
+
+```bash
+SINGLE_GPU=3 STORE_DEVICE=mlx5_2 MC_TE_FILTERS=mlx5_2 \
+MASTER_PORT=50161 MASTER_METRICS_PORT=19003 \
+bash scripts/mooncake_experiments/run.sh --probe-store
+```
+
+无需模型或 trace，使用相同的 embedded Store 拓扑、64 MiB CPU 池和 16 MiB 本地缓冲区，
+先测 CPU、再测所选 GPU。每种内存分别测试 64 KiB 单缓冲区与 1 MiB 双缓冲区的注册、
+写入、存在性、读回和逐字节校验，所有已注册 tensor 都存活到 Store 关闭。
+该测试只使用 `SINGLE_GPU`，不使用 PD 的 GPU 列表。启动前检查 GPU 是否空闲及 Master 端口。
+`PROBE_TIMEOUT`（默认 90 秒）限制整个测试；超时、传输故障或 Ctrl-C 后清理本次子进程。
+结果位于 `/results/<UTC时间>-store-probe-<进程号>`，`probe.progress.json` 保存最后一个操作阶段，
+`probe.environment.json` 保存驱动、peer-memory 模块及相关环境变量。`--diagnose` 也支持该目录。
+
+CPU 成功而 GPU 失败，说明无需 vLLM 即可复现 GPU 缓冲区路径故障；两者成功则继续检查
+vLLM 的 KV 分配、注册范围和并发访问。小缓冲区通过不能证明大 KV 缓冲区或跨节点传输正常。
+
+### 查看运行结果
+
 只查看最近一次实际运行的关键错误，无需加载模型或重新压测：
 
 ```bash
