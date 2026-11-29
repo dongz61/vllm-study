@@ -18,7 +18,7 @@ ERRORS = re.compile(
     r"out of memory|device-side assert|segmentation fault",
     re.IGNORECASE,
 )
-RUN_NAME = re.compile(r"\d{8}T\d{6}Z-(?:pd|single|store-probe)-\d+")
+RUN_NAME = re.compile(r"\d{8}T\d{6}Z-(?:pd|single|store-probe|rdma)-\d+")
 
 
 def latest_run(root):
@@ -139,6 +139,7 @@ def report(run):
             *run.glob("decode*.log"),
             *run.glob("single*.log"),
             *run.glob("probe.log"),
+            *run.glob("perftest.*.client.log"),
         ]
     )
     if not logs:
@@ -147,6 +148,8 @@ def report(run):
         )
     for path in [*logs[:4], run / "master.log"]:
         output += [f"=== {path.name} ===", log_excerpt(path)]
+    if not logs and (run / "build.log").is_file():
+        output += ["=== build.log ===", log_excerpt(run / "build.log")]
     return "\n".join(output)
 
 

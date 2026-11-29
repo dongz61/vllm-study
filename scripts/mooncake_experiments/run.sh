@@ -18,9 +18,11 @@ case "${1:-}" in
   --sync-runtime) sync_runtime=1 ;;
   --diagnose) diagnose=1 ;;
   --probe-store) probe_store=1 ;;
+  --probe-rdma) exec bash "$script_dir/perftest.sh" ;;
   --help|-h)
-    echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only|--sync-runtime|--probe-store|--diagnose [RUN_DIR]]'
+    echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only|--sync-runtime|--probe-store|--probe-rdma|--diagnose [RUN_DIR]]'
     echo '--probe-store tests small CPU/GPU buffers with Store, without a model or trace.'
+    echo '--probe-rdma builds and runs CUDA perftest in a separate diagnostic container.'
     echo '--diagnose reads compact logs only; it does not load a model or need a trace.'
     echo '--sync-runtime backs up and deploys the MultiConnector Python fix, then runs.'
     echo 'Edit config.sh, or override settings with environment variables.'

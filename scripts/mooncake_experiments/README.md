@@ -159,6 +159,32 @@ vLLM 的 KV 分配、注册范围和并发访问。小缓冲区通过不能证�
 这只是每次启动时的环境变量，不修改驱动、不卸载模块。参见
 [Mooncake 官方构建说明](https://kvcache-ai.github.io/Mooncake/getting_started/build.html)。
 
+### 独立原生 RDMA 对照
+
+当 Store 小测试的 GPU put 失败时，用不依赖 Mooncake 的 CUDA perftest 作交叉验证：
+
+```bash
+SINGLE_GPU=3 STORE_DEVICE=mlx5_2 bash scripts/mooncake_experiments/run.sh --probe-rdma
+```
+
+宿主机脚本从原容器保存文件系统快照，创建仅暴露所选 GPU UUID 的独立诊断容器，挂载仓库和
+结果目录。首次运行在诊断容器中通过 apt 安装构建依赖，从官方仓库下载固定的 perftest
+`26.07.8`（commit 前缀 `a31f9ea`），编译并检查 CUDA/DMA-BUF 支持。
+构建日志保存在结果目录的 `build.log`，总构建超时默认 1200 秒；后续复用该诊断容器和二进制。
+原容器的包和进程不由该脚本修改或停止。脚本需要网络访问 apt 源和 GitHub。
+
+依次运行 CPU、GPU peer-memory、GPU DMA-BUF 三组 `ib_write_bw`，默认每组 64 KiB、100 次，
+每组超时 60 秒。服务端和客户端使用相同参数，两端都在本机、使用同一网卡；GPU 用例的两个
+进程均只访问选定的一张 GPU。就绪检查读取 `/proc/net/tcp*`，不占用 perftest 的握手连接。
+CPU 基线失败时跳过 GPU 用例。默认端口为 18515–18517，可修改 `PERFTEST_BASE_PORT`；
+`PERFTEST_IB_PORT`、`PERFTEST_GID_INDEX`、`PERFTEST_SIZE`、`PERFTEST_ITERS` 等也在 config 中。
+退出或 Ctrl-C 时停止本次诊断容器，保留容器、镜像、已构建工具和 `/results/*-rdma-*` 日志。
+
+这里的 `PASS` 仅表示 verbs 传输完成，未进行逐字节数据校验；同机同卡用例也不证明跨节点带宽。
+诊断容器安装的 RDMA 用户态库可能与原环境不同，包版本、动态链接信息和构建配置均保存在结果中。
+原生测试失败需要结合 CPU 基线、注册阶段和完成错误分析；不能只凭失败就断定硬件故障。
+原生测试成功则进一步比较 Mooncake 的注册逻辑及两套用户态库，而非直接归因于 vLLM。
+
 ### 查看运行结果
 
 只查看最近一次实际运行的关键错误，无需加载模型或重新压测：

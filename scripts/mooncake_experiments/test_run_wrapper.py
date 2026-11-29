@@ -20,6 +20,71 @@ def bash_executable():
 
 class WrapperTests(unittest.TestCase):
     @unittest.skipUnless(bash_executable(), "Bash is not installed")
+    def test_native_wrapper_rejects_busy_gpu_and_stops_only_its_diagnostic(self):
+        script = Path(__file__).with_name("perftest.sh").resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            startup, capture = root / "bash_env.sh", root / "docker_args.txt"
+            startup.write_text(
+                'MOCK_RESULTS_POSIX=$(cd "$MOCK_RESULTS" && pwd)\n'
+                'MOCK_REPO_POSIX=$(cd "$MOCK_REPO" && pwd)\n'
+                "git() { echo fixture-commit; }\n"
+                "flock() { return 0; }\n"
+                'nvidia-smi() { echo "GPU-test, $MOCK_USED_MIB"; }\n'
+                "docker() {\n"
+                ' printf "<%s>" "$@" >> "$DOCKER_CAPTURE"\n'
+                ' printf "\\n" >> "$DOCKER_CAPTURE"\n'
+                ' if [[ "$1" == inspect ]]; then\n'
+                '  case "$*" in\n'
+                "   *vllm-study.rdma-source*) echo source-id ;;\n"
+                "   *vllm-study.rdma-gpu*) echo GPU-test ;;\n"
+                '   *vllm-study.rdma-repo*) echo "$MOCK_REPO_POSIX" ;;\n'
+                '   *.Mounts*) echo "$MOCK_RESULTS_POSIX" ;;\n'
+                "   *.State.Running*) echo false ;;\n"
+                "   *.Id*) echo source-id ;;\n"
+                '   *) echo "{}" ;;\n'
+                "  esac\n"
+                ' elif [[ "$*" == *perftest_probe.py* ]]; then return 17\n'
+                " fi\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for used, expected in (("4096", 2), ("0", 17)):
+                with self.subTest(used=used):
+                    capture.write_text("")
+                    env = {
+                        **os.environ,
+                        "BASH_ENV": startup.as_posix(),
+                        "MOCK_RESULTS": root.as_posix(),
+                        "MOCK_REPO": script.parents[2].as_posix(),
+                        "DOCKER_CAPTURE": capture.as_posix(),
+                        "MOCK_USED_MIB": used,
+                        "SINGLE_GPU": "3",
+                        "CONTAINER": "fixture-source",
+                        "GPU_BUSY_MIB": "512",
+                    }
+                    for name in ("CONFIG_FILE", "PERFTEST_DIAG_CONTAINER"):
+                        env.pop(name, None)
+                    result = subprocess.run(
+                        [bash_executable(), script.as_posix()],
+                        env=env,
+                        text=True,
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(
+                        result.returncode, expected, result.stdout + result.stderr
+                    )
+                    args = capture.read_text()
+                    if used == "4096":
+                        self.assertEqual(args, "")
+                    else:
+                        self.assertIn("<stop><-t><10><fixture-source-rdma-gpu3>", args)
+                        self.assertNotIn("<stop><-t><10><fixture-source>", args)
+                        self.assertIn("perftest_build.sh", args)
+                        self.assertIn("<fixture-source-rdma-gpu3><uv>", args)
+
+    @unittest.skipUnless(bash_executable(), "Bash is not installed")
     def test_gpu_registration_flag_reaches_docker_without_empty_override(self):
         script = Path(__file__).with_name("run.sh").resolve()
         with tempfile.TemporaryDirectory() as directory:
