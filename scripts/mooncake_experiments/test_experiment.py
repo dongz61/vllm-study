@@ -30,6 +30,7 @@ from runner import (
     stream_completion,
     sync_runtime,
     tcp_listeners,
+    write_store_configs,
 )
 from trace_utils import TokenBuilder, scheduled_offsets, select_rows, validate_row
 
@@ -155,6 +156,34 @@ class PlanTests(unittest.TestCase):
                 children[1]["kv_role"],
                 "kv_both" if engine["role"] == "prefill" else "kv_consumer",
             )
+
+    def test_decode_pool_size_changes_only_decode_store_config(self):
+        for override, mode, size in (
+            ("", "embedded", "18GB"),
+            ("0", "standalone-store", 0),
+            ("12GB", "embedded", "12GB"),
+        ):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
+                cfg = settings(
+                    {
+                        "MODE": "pd",
+                        "PREFILL_GPUS": "0,4",
+                        "DECODE_GPUS": "5",
+                        "STORE_SEGMENT_SIZE": "18GB",
+                        "DECODE_STORE_SEGMENT_SIZE": override,
+                    }
+                )
+                engines, _ = engine_plan(cfg)
+                paths = write_store_configs(cfg, engines, Path(tmp))
+                self.assertEqual(paths["prefill0"], paths["prefill1"])
+                self.assertEqual(paths["prefill0"] == paths["decode0"], not override)
+                prefill = json.loads(paths["prefill0"].read_text())
+                self.assertEqual(prefill["mode"], "embedded")
+                self.assertEqual(prefill["global_segment_size"], "18GB")
+                decode = json.loads(paths["decode0"].read_text())
+                self.assertEqual(
+                    decode, {**prefill, "mode": mode, "global_segment_size": size}
+                )
 
     def test_reject_gpu_overlap_including_leading_zero(self):
         with self.assertRaisesRegex(ValueError, "different GPU"):

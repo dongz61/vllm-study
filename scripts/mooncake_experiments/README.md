@@ -128,6 +128,52 @@ TCP 端口必须在宿主机上
 实际 Master 启动、RPC 就绪状态和服务日志判断兼容性。gflags 的 `--helpshort`
 会按文件名筛选参数，不能用于完整校验。无需修改或停止占用原默认 9003 的服务。
 
+### 2P1D 对照 D 是否贡献 Store 内存
+
+`STORE_SEGMENT_SIZE` 设置每个 P 的内存段大小。PD 模式下可通过
+`DECODE_STORE_SEGMENT_SIZE` 单独设置每个 D 的贡献量。默认留空时 D 继承
+`STORE_SEGMENT_SIZE`，正值为 D 自己的内存段大小，`0` 表示 D 作为 Store 客户端，
+贡献 0 字节。D 在两组都保留 `MooncakeStoreConnector` 的 `kv_consumer` 角色和
+`MooncakeConnector` 的 P→D 接收路径。P 仍可查询、读取和写入同一个 Store。
+
+下面以总内存池 36 GiB 做 20 条请求的初始对照。每轮启动独立 Master 和空池，
+固定 GPU 角色、网卡、trace 样本、到达速率和并发上限。
+
+| 组别 | GPU0、GPU4（P）每实例 | GPU5（D） | 总容量 |
+| --- | --- | --- | --- |
+| A，D 不贡献 | 18 GiB | 0 GiB | 36 GiB |
+| B，D 贡献 | 12 GiB | 12 GiB | 36 GiB |
+
+```bash
+run_pd_pool() {
+  GPU_BUSY_MIB=1536 MODE=pd PREFILL_GPUS=0,4 DECODE_GPUS=5 \
+    PD_PROTOCOL=rdma STORE_PROTOCOL=rdma STORE_DEVICE=mlx5_2 \
+    MC_TE_FILTERS=mlx5_2 WITH_NVIDIA_PEERMEM=0 \
+    STORE_SEGMENT_SIZE="$1" DECODE_STORE_SEGMENT_SIZE="$2" \
+    ARRIVAL_MODE=rate REQUEST_RATE=2 NUM_REQUESTS="${NUM_REQUESTS:-20}" MAX_CONCURRENCY=4 \
+    MASTER_PORT=50161 MASTER_METRICS_PORT=19003 \
+    API_BASE_PORT=18180 BOOTSTRAP_BASE_PORT=19180 \
+    bash scripts/mooncake_experiments/run.sh
+}
+
+run_pd_pool 18GB 0 && run_pd_pool 12GB 12GB
+```
+
+如果需要延长回放且宿主机与容器留有相应的可用内存，可以将总池扩到 96 GiB，
+使用 `run_pd_pool 48GB 0 && run_pd_pool 32GB 32GB`。两组使用相同的
+`NUM_REQUESTS`，并核对分配失败与驱逐记录，判断池容量是否在影响比较。
+
+先核对两组的 `selected_trace_sha256` 相同且 `status` 均为 `PASS`。查看
+`master_segments.before.json` 的实际挂载容量，并结合 `master_segments.after.json`
+的段使用量判断数据落点。如果 Master 没有提供明细接口，快照会保存错误，可从
+`master.log` 的段挂载和容量记录确认实际内存池。
+
+比较 `summary.json` 的 `output_tokens_per_second`、`successful_requests_per_second`
+及 TTFT p95。若两组请求吞吐都接近设定的到达速率，再提高负载做对照。
+正式读数可按 AB、BA、AB 顺序交替重跑，报告每对的吞吐差值和中位数。若要测量在
+P 容量固定时直接加入 D 的综合效果，可额外比较 `12GB 0` 与 `12GB 12GB`，
+此时池总容量也会从 24 GiB 增至 36 GiB。
+
 ## 结果与判断
 
 ### 独立检查 CPU/GPU Store 缓冲区
@@ -224,6 +270,8 @@ bash scripts/mooncake_experiments/run.sh --diagnose /results/20261126T101347Z-pd
 | `selected_trace.jsonl` / `trace_summary.json` | 实际样本、跳过数量、选择数据的 SHA256 |
 | `versions.json` / `prompt_digests.json` | 依赖版本、脚本 SHA256、生成 token 序列摘要 |
 | `runtime_python_diffs.json` | 挂载源码与运行时 Python 文件的比较结果 |
+| `mooncake.json` / `mooncake.decode.json` | 默认 Store 配置及显式设置的 D 配置 |
+| `master_segments.before.json` / `master_segments.after.json` | 设置 D 的 Store 容量时保存的 Master 段容量和使用量 |
 | `ports.json` | 实际 TCP 监听端口的启动前检查，含冲突端口和用途 |
 | `master.log` / `single0.log` / `prefill*.log` / `decode*.log` | 服务日志 |
 | `requests.jsonl` / `summary.json` | 路由、发送延迟、HTTP 错误、用量校验、结果汇总 |

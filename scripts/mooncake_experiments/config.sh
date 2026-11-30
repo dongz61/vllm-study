@@ -31,6 +31,7 @@ export MAX_NUM_SEQS=${MAX_NUM_SEQS:-4}
 export MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-2048}
 export GPU_BUSY_MIB=${GPU_BUSY_MIB:-512}             # refuse GPUs already this busy
 export STORE_SEGMENT_SIZE=${STORE_SEGMENT_SIZE:-8GB} # CPU pool per vLLM instance
+export DECODE_STORE_SEGMENT_SIZE=${DECODE_STORE_SEGMENT_SIZE:-} # blank=inherit; 0=client only
 export STORE_BUFFER_SIZE=${STORE_BUFFER_SIZE:-256MB}
 export STORE_PROTOCOL=${STORE_PROTOCOL:-rdma}
 export STORE_DEVICE=${STORE_DEVICE:-mlx5_0}

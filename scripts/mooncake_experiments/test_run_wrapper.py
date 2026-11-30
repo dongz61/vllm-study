@@ -130,6 +130,51 @@ class WrapperTests(unittest.TestCase):
                     self.assertIn("store_probe.py", args)
                     self.assertNotIn("<prepare>", args)
 
+    @unittest.skipUnless(bash_executable(), "Bash is not installed")
+    def test_decode_pool_override_reaches_prepare_and_run(self):
+        script = Path(__file__).with_name("run.sh").resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            startup, capture = root / "bash_env.sh", root / "docker_args.txt"
+            trace = root / "trace.jsonl"
+            trace.touch()
+            startup.write_text(
+                "git() { echo fixture-commit; }\n"
+                "docker() {\n"
+                '  printf "<pool=%s>" "$DECODE_STORE_SEGMENT_SIZE" '
+                '>> "$DOCKER_CAPTURE"\n'
+                '  printf "<%s>" "$@" >> "$DOCKER_CAPTURE"\n'
+                '  printf "\\n" >> "$DOCKER_CAPTURE"\n'
+                '  if [[ "${1:-}" == inspect && "${2:-}" == -f ]]; then\n'
+                "    echo true\n"
+                "  fi\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "BASH_ENV": startup.as_posix(),
+                "DOCKER_CAPTURE": capture.as_posix(),
+                "DECODE_STORE_SEGMENT_SIZE": "0",
+                "MODE": "pd",
+                "TRACE_PATH": trace.as_posix(),
+            }
+            env.pop("CONFIG_FILE", None)
+            result = subprocess.run(
+                [bash_executable(), script.as_posix()],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            args = capture.read_text().splitlines()
+            for action in ("prepare", "run"):
+                with self.subTest(action=action):
+                    call = next(line for line in args if line.endswith(f"<{action}>"))
+                    self.assertIn("<--env><DECODE_STORE_SEGMENT_SIZE>", call)
+                    self.assertTrue(call.startswith("<pool=0>"))
+
 
 if __name__ == "__main__":
     unittest.main()

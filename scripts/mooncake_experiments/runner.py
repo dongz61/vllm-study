@@ -35,6 +35,7 @@ STRINGS = {
     "ARRIVAL_MODE": "trace",
     "OVERLONG_POLICY": "skip",
     "STORE_SEGMENT_SIZE": "8GB",
+    "DECODE_STORE_SEGMENT_SIZE": "",
     "STORE_BUFFER_SIZE": "256MB",
     "STORE_PROTOCOL": "rdma",
     "STORE_DEVICE": "mlx5_0",
@@ -339,6 +340,38 @@ def engine_command(cfg, engine):
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+
+def write_store_configs(cfg, engines, run):
+    store = {
+        "mode": "embedded",
+        "metadata_server": "P2PHANDSHAKE",
+        "master_server_address": f"127.0.0.1:{cfg['MASTER_PORT']}",
+        "global_segment_size": cfg["STORE_SEGMENT_SIZE"],
+        "local_buffer_size": cfg["STORE_BUFFER_SIZE"],
+        "protocol": cfg["STORE_PROTOCOL"],
+        "device_name": cfg["STORE_DEVICE"],
+        "enable_offload": False,
+    }
+    default_path = run / "mooncake.json"
+    write_json(default_path, store)
+    paths = {engine["name"]: default_path for engine in engines}
+    decode_size = cfg["DECODE_STORE_SEGMENT_SIZE"].strip()
+    if cfg["MODE"] == "pd" and decode_size:
+        client_only = decode_size == "0"
+        decode_path = run / "mooncake.decode.json"
+        write_json(
+            decode_path,
+            {
+                **store,
+                "mode": "standalone-store" if client_only else "embedded",
+                "global_segment_size": 0 if client_only else decode_size,
+            },
+        )
+        for engine in engines:
+            if engine["role"] == "decode":
+                paths[engine["name"]] = decode_path
+    return paths
 
 
 def active_vllm_processes():
@@ -842,6 +875,7 @@ async def replay(client, cfg, engines, rows, prompts, run, supervisor):
         "elapsed_seconds": elapsed,
         "benchmark_timed_out": timed_out,
         "fatal_error": fatal_error,
+        "successful_requests_per_second": len(ok) / elapsed,
         "output_tokens_per_second": sum(r["usage"]["completion_tokens"] for r in ok)
         / elapsed,
         "scope": "single host; Store operations are not proof of cross-node traffic",
@@ -876,6 +910,19 @@ async def snapshot_metrics(client, engines, run, phase):
         (run / f"metrics.{phase}.{engine['name']}.prom").write_text(response.text)
         counters[engine["name"]] = store_counters(response.text)
     return counters
+
+
+async def snapshot_master_segments(client, cfg, run, phase):
+    import httpx
+
+    url = f"http://127.0.0.1:{cfg['MASTER_METRICS_PORT']}/get_segments_detail"
+    try:
+        response = await client.get(url, timeout=5)
+        response.raise_for_status()
+        details = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        details = {"error": str(exc)}
+    write_json(run / f"master_segments.{phase}.json", details)
 
 
 def audit_transport_errors(run, engines):
@@ -970,17 +1017,8 @@ async def experiment(cfg):
         if p.suffix in (".py", ".sh")
     }
     write_json(run / "versions.json", versions)
-    store = {
-        "mode": "embedded",
-        "metadata_server": "P2PHANDSHAKE",
-        "master_server_address": f"127.0.0.1:{cfg['MASTER_PORT']}",
-        "global_segment_size": cfg["STORE_SEGMENT_SIZE"],
-        "local_buffer_size": cfg["STORE_BUFFER_SIZE"],
-        "protocol": cfg["STORE_PROTOCOL"],
-        "device_name": cfg["STORE_DEVICE"],
-        "enable_offload": False,
-    }
-    write_json(run / "mooncake.json", store)
+    store_paths = write_store_configs(cfg, engines, run)
+    record_pool_segments = len(set(store_paths.values())) > 1
     # Keep IPC paths short (Unix socket path limits) and unique per run. The
     # Store child also has a separate lookup_rpc_port for each instance above.
     rpc_dir = tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp")
@@ -1024,6 +1062,7 @@ async def experiment(cfg):
                 engine_env = {
                     **env,
                     "CUDA_VISIBLE_DEVICES": engine["gpu"],
+                    "MOONCAKE_CONFIG_PATH": str(store_paths[engine["name"]]),
                     "VLLM_MOONCAKE_BOOTSTRAP_PORT": str(engine["bootstrap_port"]),
                 }
                 supervisor.start(
@@ -1053,6 +1092,8 @@ async def experiment(cfg):
                         )
                     engine["engine_id"] = info["0"]["engine_id"]
             write_json(run / "engines.json", engines)
+            if record_pool_segments:
+                await snapshot_master_segments(client, cfg, run, "before")
             before = await snapshot_metrics(client, engines, run, "before")
             monitor.start()
             summary = await replay(client, cfg, engines, rows, prompts, run, supervisor)
@@ -1065,6 +1106,8 @@ async def experiment(cfg):
             await asyncio.sleep(12)
             supervisor.check()
             after = await snapshot_metrics(client, engines, run, "after")
+            if record_pool_segments:
+                await snapshot_master_segments(client, cfg, run, "after")
             deltas = {
                 name: {
                     key: value - before[name].get(key, 0)
