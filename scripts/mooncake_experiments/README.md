@@ -95,6 +95,34 @@ bash scripts/mooncake_experiments/run.sh --prepare-only
 - TTFT 是从请求发出到第一个非空文本流事件的时间，字段为 `ttft_text_seconds`；
   文本事件不等于单个 token，因此不据此计算逐 token ITL。
 
+### Prefix 复用分析
+
+分析已保存的结果时，可传结果目录名或容器内路径。`ideal` 来自这次选中的
+`selected_trace.jsonl`。如果有完整的回放前后指标，`observed_prefill` 会给出本地
+GPU、Store 和合计的实测复用率，以 Prefill prompt token 为分母。
+
+```bash
+bash scripts/mooncake_experiments/run.sh --prefix-reuse d-out-1000-cur256
+```
+
+分析原始 trace 时，沿用回放的选样参数和 32K 默认长度门槛。下面直接检查
+`TRACE_OFFSET=2404` 的 1000 条窗口，也可从原始 trace 扫描候选窗口。
+
+```bash
+MODE=pd PREFILL_GPUS=0,4 TRACE_OFFSET=2404 NUM_REQUESTS=1000 \
+  bash scripts/mooncake_experiments/run.sh --prefix-reuse
+```
+
+```bash
+MODE=pd PREFILL_GPUS=0,4 NUM_REQUESTS=1000 \
+  bash scripts/mooncake_experiments/run.sh --prefix-reuse --scan-step 100
+```
+
+理想值按请求顺序匹配完整的 `HASH_BLOCK_TOKENS` 块，假设先前请求的 KV 立即可用并保持
+驻留。`shared_prefix_pct` 是所有 P 共享时的理想复用率，`same_prefill_prefix_pct`
+使用回放的轮询路由，`extra_cross_prefill_pp` 是两者相差的百分点。扫描以可用请求为
+步长，按跨 P 共享增量排前五个窗口，返回可直接用于回放的 `trace_offset`。
+
 ## Store 与 PD 路径
 
 `MODE=single` 只启用 `MooncakeStoreConnector`。`MODE=pd` 使用当前版本的

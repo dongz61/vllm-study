@@ -16,11 +16,13 @@ prepare_only=0
 sync_runtime=0
 diagnose=0
 probe_store=0
+prefix_reuse=0
 case "${1:-}" in
   --prepare-only) prepare_only=1 ;;
   --sync-runtime) sync_runtime=1 ;;
   --diagnose) diagnose=1 ;;
   --probe-store) probe_store=1 ;;
+  --prefix-reuse) prefix_reuse=1; shift ;;
   --probe-rdma) exec bash "$script_dir/perftest.sh" ;;
   --inspect-gdr) exec bash "$script_dir/inspect_gdr.sh" ;;
   --help|-h)
@@ -30,6 +32,7 @@ case "${1:-}" in
     echo '--probe-rdma builds and runs CUDA perftest in a separate diagnostic container.'
     echo '--inspect-gdr reads host PCIe/ACS, GPU BAR1 and driver information; sudo gives fuller PCI access.'
     echo '--diagnose reads compact logs only; it does not load a model or need a trace.'
+    echo '--prefix-reuse [RUN_DIR | --scan-step N] analyzes a saved run or scans the trace.'
     echo '--sync-runtime backs up and deploys the MultiConnector Python fix, then runs.'
     echo 'Edit config.sh, or override settings with environment variables.'
     echo 'Example: MODE=pd PREFILL_GPUS=3 DECODE_GPUS=4 bash scripts/mooncake_experiments/run.sh'
@@ -38,11 +41,15 @@ case "${1:-}" in
   *) echo "Unknown argument: $1" >&2; exit 2 ;;
 esac
 
-if [[ $diagnose == 1 ]]; then
+ensure_container_running() {
   docker inspect "$CONTAINER" >/dev/null
   if [[ $(docker inspect -f '{{.State.Running}}' "$CONTAINER") != true ]]; then
     docker start "$CONTAINER" >/dev/null
   fi
+}
+
+if [[ $diagnose == 1 ]]; then
+  ensure_container_running
   diagnose_args=(--root "$RESULT_ROOT")
   if [[ -n "${2:-}" ]]; then diagnose_args+=(--run-dir "$2"); fi
   docker exec -w /tmp "$CONTAINER" \
@@ -51,7 +58,15 @@ if [[ $diagnose == 1 ]]; then
   exit 0
 fi
 
-if [[ $probe_store == 0 && -z "$TRACE_PATH" ]]; then
+needs_trace=1
+if [[ $probe_store == 1 ]]; then needs_trace=0; fi
+if [[ $prefix_reuse == 1 ]]; then
+  case "${1:-}" in
+    ''|--scan-step|--scan-step=*) ;;
+    *) needs_trace=0 ;;
+  esac
+fi
+if [[ $needs_trace == 1 && -z "$TRACE_PATH" ]]; then
   workspace=$(dirname -- "$repo")
   candidates=(
     "$workspace/Mooncake/FAST25-release/traces/synthetic_trace.jsonl"
@@ -64,7 +79,7 @@ if [[ $probe_store == 0 && -z "$TRACE_PATH" ]]; then
     if [[ -f "$candidate" ]]; then TRACE_PATH=$candidate; break; fi
   done
 fi
-if [[ $probe_store == 0 && ! -f "$TRACE_PATH" ]]; then
+if [[ $needs_trace == 1 && ! -f "$TRACE_PATH" ]]; then
   echo 'Synthetic trace not found. Set TRACE_PATH to its host JSONL path.' >&2
   find "$(dirname -- "$repo")" -maxdepth 5 -type f \
     -iname '*synthetic*.jsonl' -print 2>/dev/null >&2 || true
@@ -72,6 +87,23 @@ if [[ $probe_store == 0 && ! -f "$TRACE_PATH" ]]; then
 fi
 
 export TRACE_PATH
+if [[ $prefix_reuse == 1 ]]; then
+  ensure_container_running
+  prefix_command=(docker exec -i -w /tmp
+    --env MODE --env PREFILL_GPUS --env TRACE_PATH --env TRACE_OFFSET
+    --env NUM_REQUESTS --env HASH_BLOCK_TOKENS --env MAX_MODEL_LEN
+    --env OUTPUT_TOKENS --env OVERLONG_POLICY "$CONTAINER"
+    uv run --no-project --offline --no-python-downloads --python /usr/bin/python3
+    python -u -B "$CONTAINER_REPO/scripts/mooncake_experiments/prefix_reuse.py"
+    --root "$RESULT_ROOT" "$@")
+  if [[ $needs_trace == 1 ]]; then
+    "${prefix_command[@]}" < "$TRACE_PATH"
+  else
+    "${prefix_command[@]}" < /dev/null
+  fi
+  exit 0
+fi
+
 export SOURCE_COMMIT
 SOURCE_COMMIT=$(git -C "$repo" rev-parse HEAD)
 export RUN_DIR="$RESULT_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-$MODE-$$"
@@ -95,10 +127,7 @@ if [[ -n "$WITH_NVIDIA_PEERMEM" ]]; then
   docker_env+=(--env "WITH_NVIDIA_PEERMEM=$WITH_NVIDIA_PEERMEM")
 fi
 
-docker inspect "$CONTAINER" >/dev/null
-if [[ $(docker inspect -f '{{.State.Running}}' "$CONTAINER") != true ]]; then
-  docker start "$CONTAINER" >/dev/null
-fi
+ensure_container_running
 runner="$CONTAINER_REPO/scripts/mooncake_experiments/runner.py"
 if [[ $probe_store == 1 ]]; then
   runner="$CONTAINER_REPO/scripts/mooncake_experiments/store_probe.py"

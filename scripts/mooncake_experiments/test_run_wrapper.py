@@ -190,6 +190,49 @@ class WrapperTests(unittest.TestCase):
                         )
                     )
 
+    @unittest.skipUnless(bash_executable(), "Bash is not installed")
+    def test_prefix_analysis_accepts_saved_run_or_streamed_trace(self):
+        script = Path(__file__).with_name("run.sh").resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            startup = root / "bash_env.sh"
+            trace = root / "trace.jsonl"
+            trace.write_text("trace fixture\n")
+            startup.write_text(
+                "docker() {\n"
+                '  if [[ "$1" == inspect && "$2" == -f ]]; then\n'
+                "    echo true\n"
+                '  elif [[ "$*" == *prefix_reuse.py* ]]; then\n'
+                '    printf "<%s>" "$@"\n'
+                "    cat\n"
+                "  fi\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            env = {**os.environ, "BASH_ENV": startup.as_posix()}
+            env.pop("CONFIG_FILE", None)
+            for args, path, marker in (
+                (["d-out-1000-cur256"], "/missing-trace", "<d-out-1000-cur256>"),
+                (
+                    ["--scan-step", "100"],
+                    trace.as_posix(),
+                    "<--scan-step><100>trace fixture",
+                ),
+            ):
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        [bash_executable(), script.as_posix(), "--prefix-reuse", *args],
+                        env={**env, "TRACE_PATH": path},
+                        text=True,
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(
+                        result.returncode, 0, result.stdout + result.stderr
+                    )
+                    self.assertIn(marker, result.stdout)
+                    self.assertIn("prefix_reuse.py", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
