@@ -131,7 +131,7 @@ class WrapperTests(unittest.TestCase):
                     self.assertNotIn("<prepare>", args)
 
     @unittest.skipUnless(bash_executable(), "Bash is not installed")
-    def test_decode_pool_override_reaches_prepare_and_run(self):
+    def test_decode_overrides_reach_prepare_and_run(self):
         script = Path(__file__).with_name("run.sh").resolve()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -143,6 +143,7 @@ class WrapperTests(unittest.TestCase):
                 "docker() {\n"
                 '  printf "<pool=%s>" "$DECODE_STORE_SEGMENT_SIZE" '
                 '>> "$DOCKER_CAPTURE"\n'
+                '  printf "<nic=%s>" "$DECODE_RDMA_DEVICE" >> "$DOCKER_CAPTURE"\n'
                 '  printf "<%s>" "$@" >> "$DOCKER_CAPTURE"\n'
                 '  printf "\\n" >> "$DOCKER_CAPTURE"\n'
                 '  if [[ "${1:-}" == inspect && "${2:-}" == -f ]]; then\n'
@@ -156,6 +157,7 @@ class WrapperTests(unittest.TestCase):
                 "BASH_ENV": startup.as_posix(),
                 "DOCKER_CAPTURE": capture.as_posix(),
                 "DECODE_STORE_SEGMENT_SIZE": "0",
+                "DECODE_RDMA_DEVICE": "mlx5_3",
                 "MODE": "pd",
                 "TRACE_PATH": trace.as_posix(),
             }
@@ -173,7 +175,8 @@ class WrapperTests(unittest.TestCase):
                 with self.subTest(action=action):
                     call = next(line for line in args if line.endswith(f"<{action}>"))
                     self.assertIn("<--env><DECODE_STORE_SEGMENT_SIZE>", call)
-                    self.assertTrue(call.startswith("<pool=0>"))
+                    self.assertIn("<--env><DECODE_RDMA_DEVICE>", call)
+                    self.assertTrue(call.startswith("<pool=0><nic=mlx5_3>"))
 
 
 if __name__ == "__main__":

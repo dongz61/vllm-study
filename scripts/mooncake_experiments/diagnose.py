@@ -102,6 +102,7 @@ def report(run):
             "PREFILL_GPUS",
             "DECODE_GPUS",
             "STORE_DEVICE",
+            "DECODE_RDMA_DEVICE",
             "MC_TE_FILTERS",
             "WITH_NVIDIA_PEERMEM",
             "MAX_CONCURRENCY",

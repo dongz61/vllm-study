@@ -174,6 +174,31 @@ run_pd_pool 18GB 0 && run_pd_pool 12GB 12GB
 P 容量固定时直接加入 D 的综合效果，可额外比较 `12GB 0` 与 `12GB 12GB`，
 此时池总容量也会从 24 GiB 增至 36 GiB。
 
+### 2P1D 使用两块 RDMA 网卡
+
+`DECODE_RDMA_DEVICE` 在 PD 模式下给 D 单独指定一块 HCA，应用于该实例的
+Mooncake Transfer Engine 和 Store。留空时 D 继承 `STORE_DEVICE` 和
+`MC_TE_FILTERS`。P 使用这两个公共参数。设置不同设备后，P→D 的两端分别通过
+各自的 HCA，跨 P、D 的 Store 读写也使用这组设备。
+
+复用上面的函数，从 D 入池的 4 请求试跑开始：
+
+```bash
+DECODE_RDMA_DEVICE=mlx5_3 NUM_REQUESTS=4 run_pd_pool 12GB 12GB
+```
+
+先看 `prefill*.log` 和 `decode0.log` 的设备与连接记录，再看
+`host_metrics.jsonl` 里 `mlx5_2` 和 `mlx5_3` 的 IB 端口计数增量。端口计数包含
+同卡上其他进程的流量。
+
+做入池吞吐对照时，在每种网卡布局内各跑一组 A/B，再比较两组吞吐差值：
+
+```bash
+run_pd_pool 18GB 0 && run_pd_pool 12GB 12GB &&
+  DECODE_RDMA_DEVICE=mlx5_3 run_pd_pool 18GB 0 &&
+  DECODE_RDMA_DEVICE=mlx5_3 run_pd_pool 12GB 12GB
+```
+
 ## 结果与判断
 
 ### 独立检查 CPU/GPU Store 缓冲区
@@ -271,7 +296,7 @@ bash scripts/mooncake_experiments/run.sh --diagnose /results/20261126T101347Z-pd
 | `versions.json` / `prompt_digests.json` | 依赖版本、脚本 SHA256、生成 token 序列摘要 |
 | `runtime_python_diffs.json` | 挂载源码与运行时 Python 文件的比较结果 |
 | `mooncake.json` / `mooncake.decode.json` | 默认 Store 配置及显式设置的 D 配置 |
-| `master_segments.before.json` / `master_segments.after.json` | 设置 D 的 Store 容量时保存的 Master 段容量和使用量 |
+| `master_segments.before.json` / `master_segments.after.json` | 单独配置 D 的容量或网卡时保存的 Master 段容量和使用量 |
 | `ports.json` | 实际 TCP 监听端口的启动前检查，含冲突端口和用途 |
 | `master.log` / `single0.log` / `prefill*.log` / `decode*.log` | 服务日志 |
 | `requests.jsonl` / `summary.json` | 路由、发送延迟、HTTP 错误、用量校验、结果汇总 |

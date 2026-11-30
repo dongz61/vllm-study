@@ -39,6 +39,7 @@ STRINGS = {
     "STORE_BUFFER_SIZE": "256MB",
     "STORE_PROTOCOL": "rdma",
     "STORE_DEVICE": "mlx5_0",
+    "DECODE_RDMA_DEVICE": "",
     "PD_PROTOCOL": "rdma",
     "MC_TE_FILTERS": "",
     "WITH_NVIDIA_PEERMEM": "",
@@ -100,9 +101,10 @@ def settings(environ=None):
             raise ValueError(f"{name} must be one of {choices}")
     if cfg["GPU_MEMORY_UTILIZATION"] > 1:
         raise ValueError("GPU_MEMORY_UTILIZATION must be <= 1")
+    device_name = r"[A-Za-z0-9_.:-]+"
     if cfg["MC_TE_FILTERS"]:
         devices = [name.strip() for name in cfg["MC_TE_FILTERS"].split(",")]
-        if any(not re.fullmatch(r"[A-Za-z0-9_.:-]+", name) for name in devices):
+        if any(not re.fullmatch(device_name, name) for name in devices):
             raise ValueError("MC_TE_FILTERS must be a comma-separated NIC allow-list")
         if (
             cfg["STORE_PROTOCOL"] == "rdma"
@@ -111,6 +113,10 @@ def settings(environ=None):
         ):
             raise ValueError("STORE_DEVICE must be included in MC_TE_FILTERS")
         cfg["MC_TE_FILTERS"] = ",".join(devices)
+    decode_device = cfg["DECODE_RDMA_DEVICE"].strip()
+    if decode_device and not re.fullmatch(device_name, decode_device):
+        raise ValueError("DECODE_RDMA_DEVICE must name one NIC")
+    cfg["DECODE_RDMA_DEVICE"] = decode_device
     return cfg
 
 
@@ -144,16 +150,17 @@ def engine_plan(cfg):
         )
     engines = []
     for i, (name, gpu, role) in enumerate(layout):
-        engines.append(
-            {
-                "name": name,
-                "gpu": gpu,
-                "role": role,
-                "port": cfg["API_BASE_PORT"] + i,
-                "kv_port": cfg["KV_BASE_PORT"] + i * 10,
-                "bootstrap_port": cfg["BOOTSTRAP_BASE_PORT"] + i,
-            }
-        )
+        engine = {
+            "name": name,
+            "gpu": gpu,
+            "role": role,
+            "port": cfg["API_BASE_PORT"] + i,
+            "kv_port": cfg["KV_BASE_PORT"] + i * 10,
+            "bootstrap_port": cfg["BOOTSTRAP_BASE_PORT"] + i,
+        }
+        if role == "decode" and cfg["DECODE_RDMA_DEVICE"]:
+            engine["rdma_device"] = cfg["DECODE_RDMA_DEVICE"]
+        engines.append(engine)
     ports = list(tcp_listeners(cfg, engines))
     if len(set(ports)) != len(ports) or any(not 0 < p < 65536 for p in ports):
         raise ValueError("Port ranges overlap or exceed 65535")
@@ -357,15 +364,18 @@ def write_store_configs(cfg, engines, run):
     write_json(default_path, store)
     paths = {engine["name"]: default_path for engine in engines}
     decode_size = cfg["DECODE_STORE_SEGMENT_SIZE"].strip()
-    if cfg["MODE"] == "pd" and decode_size:
+    decode_device = cfg["DECODE_RDMA_DEVICE"]
+    if cfg["MODE"] == "pd" and (decode_size or decode_device):
         client_only = decode_size == "0"
+        segment_size = decode_size or store["global_segment_size"]
         decode_path = run / "mooncake.decode.json"
         write_json(
             decode_path,
             {
                 **store,
                 "mode": "standalone-store" if client_only else "embedded",
-                "global_segment_size": 0 if client_only else decode_size,
+                "global_segment_size": 0 if client_only else segment_size,
+                "device_name": decode_device or store["device_name"],
             },
         )
         for engine in engines:
@@ -1065,6 +1075,12 @@ async def experiment(cfg):
                     "MOONCAKE_CONFIG_PATH": str(store_paths[engine["name"]]),
                     "VLLM_MOONCAKE_BOOTSTRAP_PORT": str(engine["bootstrap_port"]),
                 }
+                if device := engine.get("rdma_device"):
+                    engine_env["MC_TE_FILTERS"] = device
+                    print(
+                        f"Mooncake NIC allow-list for {engine['name']}: {device}",
+                        flush=True,
+                    )
                 supervisor.start(
                     engine["name"], engine_command(cfg, engine), engine_env
                 )

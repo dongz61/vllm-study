@@ -185,6 +185,39 @@ class PlanTests(unittest.TestCase):
                     decode, {**prefill, "mode": mode, "global_segment_size": size}
                 )
 
+    def test_decode_uses_its_own_rdma_device_with_either_pool_membership(self):
+        for decode_size, expected_size in (("", "12GB"), ("0", 0)):
+            with (
+                self.subTest(decode_size=decode_size),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                cfg = settings(
+                    {
+                        "MODE": "pd",
+                        "PREFILL_GPUS": "0,4",
+                        "DECODE_GPUS": "5",
+                        "STORE_SEGMENT_SIZE": "12GB",
+                        "DECODE_STORE_SEGMENT_SIZE": decode_size,
+                        "STORE_DEVICE": "mlx5_2",
+                        "MC_TE_FILTERS": "mlx5_2",
+                        "DECODE_RDMA_DEVICE": " mlx5_3 ",
+                    }
+                )
+                engines, _ = engine_plan(cfg)
+                paths = write_store_configs(cfg, engines, Path(tmp))
+                self.assertEqual(cfg["MC_TE_FILTERS"], "mlx5_2")
+                self.assertEqual(
+                    [engine.get("rdma_device") for engine in engines],
+                    [None, None, "mlx5_3"],
+                )
+                prefill = json.loads(paths["prefill0"].read_text())
+                self.assertEqual(prefill["device_name"], "mlx5_2")
+                decode = json.loads(paths["decode0"].read_text())
+                self.assertEqual(decode["device_name"], "mlx5_3")
+                self.assertEqual(decode["global_segment_size"], expected_size)
+        with self.assertRaisesRegex(ValueError, "must name one NIC"):
+            settings({"DECODE_RDMA_DEVICE": "mlx5_2,mlx5_3"})
+
     def test_reject_gpu_overlap_including_leading_zero(self):
         with self.assertRaisesRegex(ValueError, "different GPU"):
             engine_plan(
