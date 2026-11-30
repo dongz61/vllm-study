@@ -23,23 +23,9 @@ case "${1:-}" in
   --probe-store) probe_store=1 ;;
   --probe-rdma) exec bash "$script_dir/perftest.sh" ;;
   --inspect-gdr) exec bash "$script_dir/inspect_gdr.sh" ;;
-  --compare-decode-pool)
-    if (( $# != 4 )); then
-      echo 'Usage: run.sh --compare-decode-pool P_SIZE_WITH_D D_SIZE P_SIZE_WITHOUT_D' >&2
-      exit 2
-    fi
-    for requests in 4 300; do
-      printf 'Running %s requests with D in the pool\n' "$requests"
-      MODE=pd USE_VLLM_DEFAULTS=1 NUM_REQUESTS="$requests" \
-        STORE_SEGMENT_SIZE="$2" DECODE_STORE_SEGMENT_SIZE="$3" bash "$script_dir/run.sh"
-      printf 'Running %s requests with D contributing zero bytes\n' "$requests"
-      MODE=pd USE_VLLM_DEFAULTS=1 NUM_REQUESTS="$requests" \
-        STORE_SEGMENT_SIZE="$4" DECODE_STORE_SEGMENT_SIZE=0 bash "$script_dir/run.sh"
-    done
-    exit 0 ;;
   --help|-h)
     echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only|--sync-runtime|--probe-store|--probe-rdma|--inspect-gdr|--diagnose [RUN_DIR]]'
-    echo '--compare-decode-pool P_SIZE_WITH_D D_SIZE P_SIZE_WITHOUT_D runs the 4- and 300-request pairs.'
+    echo 'USE_VLLM_DEFAULTS=1 uses vLLM defaults for inference settings.'
     echo '--probe-store tests small CPU/GPU buffers with Store, without a model or trace.'
     echo '--probe-rdma builds and runs CUDA perftest in a separate diagnostic container.'
     echo '--inspect-gdr reads host PCIe/ACS, GPU BAR1 and driver information; sudo gives fuller PCI access.'

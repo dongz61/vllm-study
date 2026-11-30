@@ -54,8 +54,8 @@ SINGLE_GPU=3 NUM_REQUESTS=100 bash scripts/mooncake_experiments/run.sh
 MODE=pd PREFILL_GPUS=3 DECODE_GPUS=4 \
   bash scripts/mooncake_experiments/run.sh
 
-# 改为固定速率；这会替代 trace 原有的 Poisson 到达时间。
-ARRIVAL_MODE=rate REQUEST_RATE=1 MAX_CONCURRENCY=4 \
+# 按 trace 原始时间戳调度，最多允许 4 条在途请求。
+ARRIVAL_MODE=trace TIME_SCALE=1 MAX_CONCURRENCY=4 \
   bash scripts/mooncake_experiments/run.sh
 
 # 只检查 trace、选择样本和生成计划，不启动 Master 或占用 GPU。
@@ -137,7 +137,7 @@ TCP 端口必须在宿主机上
 `MooncakeConnector` 的 P→D 接收路径。P 仍可查询、读取和写入同一个 Store。
 
 下面以总内存池 36 GiB 做 20 条请求的初始对照。每轮启动独立 Master 和空池，
-固定 GPU 角色、网卡、trace 样本、到达速率和并发上限。
+固定 GPU 角色、网卡、trace 样本、原始到达时间和并发上限。
 
 | 组别 | GPU0、GPU4（P）每实例 | GPU5（D） | 总容量 |
 | --- | --- | --- | --- |
@@ -150,17 +150,18 @@ run_pd_pool() {
     PD_PROTOCOL=rdma STORE_PROTOCOL=rdma STORE_DEVICE=mlx5_2 \
     MC_TE_FILTERS=mlx5_2 WITH_NVIDIA_PEERMEM=0 \
     STORE_SEGMENT_SIZE="$1" DECODE_STORE_SEGMENT_SIZE="$2" \
-    ARRIVAL_MODE=rate REQUEST_RATE=2 NUM_REQUESTS="${NUM_REQUESTS:-20}" MAX_CONCURRENCY=4 \
+    ARRIVAL_MODE=trace TIME_SCALE=1 NUM_REQUESTS="${NUM_REQUESTS:-20}" MAX_CONCURRENCY=4 \
     MASTER_PORT=50161 MASTER_METRICS_PORT=19003 \
     API_BASE_PORT=18180 BOOTSTRAP_BASE_PORT=19180 \
     bash scripts/mooncake_experiments/run.sh
 }
 
-run_pd_pool 18GB 0 && run_pd_pool 12GB 12GB
+run_pd_pool 18GB 0
+run_pd_pool 12GB 12GB
 ```
 
 如果需要延长回放且宿主机与容器留有相应的可用内存，可以将总池扩到 96 GiB，
-使用 `run_pd_pool 48GB 0 && run_pd_pool 32GB 32GB`。两组使用相同的
+分别执行 `run_pd_pool 48GB 0` 和 `run_pd_pool 32GB 32GB`。两组使用相同的
 `NUM_REQUESTS`，并核对分配失败与驱逐记录，判断池容量是否在影响比较。
 
 先核对两组的 `selected_trace_sha256` 相同且 `status` 均为 `PASS`。查看
@@ -169,7 +170,7 @@ run_pd_pool 18GB 0 && run_pd_pool 12GB 12GB
 `master.log` 的段挂载和容量记录确认实际内存池。
 
 比较 `summary.json` 的 `output_tokens_per_second`、`successful_requests_per_second`
-及 TTFT p95。若两组请求吞吐都接近设定的到达速率，再提高负载做对照。
+及 TTFT p95，并用 `dispatch_lag_seconds` 检查因在途上限造成的实际发送延迟。
 正式读数可按 AB、BA、AB 顺序交替重跑，报告每对的吞吐差值和中位数。若要测量在
 P 容量固定时直接加入 D 的综合效果，可额外比较 `12GB 0` 与 `12GB 12GB`，
 此时池总容量也会从 24 GiB 增至 36 GiB。
@@ -194,9 +195,10 @@ DECODE_RDMA_DEVICE=mlx5_3 NUM_REQUESTS=4 run_pd_pool 12GB 12GB
 做入池吞吐对照时，在每种网卡布局内各跑一组 A/B，再比较两组吞吐差值：
 
 ```bash
-run_pd_pool 18GB 0 && run_pd_pool 12GB 12GB &&
-  DECODE_RDMA_DEVICE=mlx5_3 run_pd_pool 18GB 0 &&
-  DECODE_RDMA_DEVICE=mlx5_3 run_pd_pool 12GB 12GB
+run_pd_pool 18GB 0
+run_pd_pool 12GB 12GB
+DECODE_RDMA_DEVICE=mlx5_3 run_pd_pool 18GB 0
+DECODE_RDMA_DEVICE=mlx5_3 run_pd_pool 12GB 12GB
 ```
 
 ### 用 vLLM 默认推理参数跑两组 4 条和两组 300 条
@@ -207,21 +209,30 @@ KV Connector 配置。`MAX_MODEL_LEN` 和 `SEED` 仍用于 trace 选样和构造
 脚本给所有 Store 实例设置 `PYTHONHASHSEED=0`，让不同进程使用一致的 prefix 块哈希，
 并在 `versions.json` 记录该值。
 
-`--compare-decode-pool` 使用此模式，依次跑 D 入池和 D 不入池的 4 条试验。两轮通过后，
-再按相同顺序各跑 300 条。三个容量参数依次为入池时每个 P、入池时每个 D、以及不入池时
-每个 P 的 CPU 内存段大小。下面两组的总池均为 240 GiB。
+每次调用运行一轮。先分别跑 D 入池和 D 不入池的 4 条试验。检查两轮结果后，再按相同
+配置各跑 300 条。两组的总池均为 240 GiB，计划到达时间取自 trace 原始时间戳。
 
 ```bash
-GPU_BUSY_MIB=1536 PREFILL_GPUS=0,4 DECODE_GPUS=5 \
-  PD_PROTOCOL=rdma STORE_PROTOCOL=rdma \
-  STORE_DEVICE=mlx5_2 MC_TE_FILTERS=mlx5_2 DECODE_RDMA_DEVICE=mlx5_3 \
-  WITH_NVIDIA_PEERMEM=0 TRACE_OFFSET=0 OUTPUT_TOKENS=0 \
-  ARRIVAL_MODE=rate REQUEST_RATE=2 MAX_CONCURRENCY=4 \
-  STARTUP_TIMEOUT=1200 BENCHMARK_TIMEOUT=3600 \
-  MASTER_PORT=50161 MASTER_METRICS_PORT=19003 \
-  API_BASE_PORT=18180 BOOTSTRAP_BASE_PORT=19180 \
-  bash scripts/mooncake_experiments/run.sh --compare-decode-pool 80GB 80GB 120GB
+run_pd_trace() {
+  GPU_BUSY_MIB=1536 MODE=pd USE_VLLM_DEFAULTS=1 PREFILL_GPUS=0,4 DECODE_GPUS=5 \
+    PD_PROTOCOL=rdma STORE_PROTOCOL=rdma \
+    STORE_DEVICE=mlx5_2 MC_TE_FILTERS=mlx5_2 DECODE_RDMA_DEVICE=mlx5_3 \
+    WITH_NVIDIA_PEERMEM=0 TRACE_OFFSET=0 OUTPUT_TOKENS=0 \
+    NUM_REQUESTS="$1" STORE_SEGMENT_SIZE="$2" DECODE_STORE_SEGMENT_SIZE="$3" \
+    ARRIVAL_MODE=trace TIMESTAMP_MULTIPLIER=0.001 TIME_SCALE=1 MAX_CONCURRENCY=4 \
+    STARTUP_TIMEOUT=1200 BENCHMARK_TIMEOUT=3600 \
+    MASTER_PORT=50161 MASTER_METRICS_PORT=19003 \
+    API_BASE_PORT=18180 BOOTSTRAP_BASE_PORT=19180 \
+    bash scripts/mooncake_experiments/run.sh
+}
 ```
+
+| 单独执行的命令 | 用途 |
+| --- | --- |
+| `run_pd_trace 4 80GB 80GB` | D 入池试跑 |
+| `run_pd_trace 4 120GB 0` | D 不入池试跑 |
+| `run_pd_trace 300 80GB 80GB` | D 入池长跑 |
+| `run_pd_trace 300 120GB 0` | D 不入池长跑 |
 
 每轮会保存独立的结果目录。比较两份 300 条结果时，检查请求数、trace SHA256、
 Store 失败键数和传输错误，再读取 `summary.json` 的输出 token 吞吐和请求吞吐。
