@@ -187,6 +187,8 @@ class PlanTests(unittest.TestCase):
         for override, mode, size in (
             ("", "embedded", "18GB"),
             ("0", "standalone-store", 0),
+            ("0GB", "standalone-store", 0),
+            ("0.0 mb", "standalone-store", 0),
             ("12GB", "embedded", "12GB"),
         ):
             with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:

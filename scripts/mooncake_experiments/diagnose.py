@@ -50,7 +50,7 @@ def latest_run(root):
     return candidates[-1]
 
 
-def log_excerpt(path, after=36):
+def log_excerpt(path, after=64):
     if not path.is_file():
         return "Log not generated"
     before, tail = deque(maxlen=4), deque(maxlen=6)
@@ -102,6 +102,8 @@ def report(run):
             "PREFILL_GPUS",
             "DECODE_GPUS",
             "USE_VLLM_DEFAULTS",
+            "STORE_SEGMENT_SIZE",
+            "DECODE_STORE_SEGMENT_SIZE",
             "STORE_DEVICE",
             "DECODE_RDMA_DEVICE",
             "MC_TE_FILTERS",

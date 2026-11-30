@@ -132,7 +132,7 @@ TCP 端口必须在宿主机上
 
 `STORE_SEGMENT_SIZE` 设置每个 P 的内存段大小。PD 模式下可通过
 `DECODE_STORE_SEGMENT_SIZE` 单独设置每个 D 的贡献量。默认留空时 D 继承
-`STORE_SEGMENT_SIZE`，正值为 D 自己的内存段大小，`0` 表示 D 作为 Store 客户端，
+`STORE_SEGMENT_SIZE`，正值为 D 自己的内存段大小，`0` 或 `0GB` 表示 D 作为 Store 客户端，
 贡献 0 字节。D 在两组都保留 `MooncakeStoreConnector` 的 `kv_consumer` 角色和
 `MooncakeConnector` 的 P→D 接收路径。P 仍可查询、读取和写入同一个 Store。
 

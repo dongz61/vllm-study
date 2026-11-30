@@ -72,6 +72,16 @@ class DiagnoseTests(unittest.TestCase):
             self.assertIn("AssertionError: bad", text)
             self.assertEqual(text.count("shutting down"), 1)
 
+    def test_decode_startup_excerpt_keeps_long_traceback_exception(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "decode0.log"
+            path.write_text(
+                "ERROR EngineCore failed to start.\nTraceback\n"
+                + '  File "worker.py", line 151, in load_from_config\n' * 44
+                + "ValueError: embedded mode requires global_segment_size > 0\n"
+            )
+            self.assertIn("ValueError: embedded mode", log_excerpt(path))
+
 
 if __name__ == "__main__":
     unittest.main()

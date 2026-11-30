@@ -376,7 +376,9 @@ def write_store_configs(cfg, engines, run):
     decode_size = cfg["DECODE_STORE_SEGMENT_SIZE"].strip()
     decode_device = cfg["DECODE_RDMA_DEVICE"]
     if cfg["MODE"] == "pd" and (decode_size or decode_device):
-        client_only = decode_size == "0"
+        client_only = bool(
+            re.fullmatch(r"(?:0+(?:\.0*)?|\.0+)\s*(?:[kmg]?b)?", decode_size, re.I)
+        )
         segment_size = decode_size or store["global_segment_size"]
         decode_path = run / "mooncake.decode.json"
         write_json(
