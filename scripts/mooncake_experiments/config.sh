@@ -8,6 +8,7 @@ export CONTAINER=${CONTAINER:-vllm-mooncake-v024}
 export CONTAINER_REPO=${CONTAINER_REPO:-/workspace/vllm-study}
 export MODEL=${MODEL:-/models/Qwen3-8B}
 export SERVED_MODEL=${SERVED_MODEL:-qwen3-8b}
+export USE_VLLM_DEFAULTS=${USE_VLLM_DEFAULTS:-0}
 
 # Host path, not a container path. Empty = discover an existing synthetic trace.
 # Prefer synthetic_trace.jsonl; filtered traces are a fallback, recorded in logs.

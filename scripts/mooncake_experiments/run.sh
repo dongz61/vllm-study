@@ -10,6 +10,7 @@ export MC_TE_FILTERS=${MC_TE_FILTERS:-}
 export WITH_NVIDIA_PEERMEM=${WITH_NVIDIA_PEERMEM:-}
 export DECODE_STORE_SEGMENT_SIZE=${DECODE_STORE_SEGMENT_SIZE:-}
 export DECODE_RDMA_DEVICE=${DECODE_RDMA_DEVICE:-}
+export USE_VLLM_DEFAULTS=${USE_VLLM_DEFAULTS:-0}
 export PROBE_TIMEOUT=${PROBE_TIMEOUT:-90}
 prepare_only=0
 sync_runtime=0
@@ -22,8 +23,23 @@ case "${1:-}" in
   --probe-store) probe_store=1 ;;
   --probe-rdma) exec bash "$script_dir/perftest.sh" ;;
   --inspect-gdr) exec bash "$script_dir/inspect_gdr.sh" ;;
+  --compare-decode-pool)
+    if (( $# != 4 )); then
+      echo 'Usage: run.sh --compare-decode-pool P_SIZE_WITH_D D_SIZE P_SIZE_WITHOUT_D' >&2
+      exit 2
+    fi
+    for requests in 4 300; do
+      printf 'Running %s requests with D in the pool\n' "$requests"
+      MODE=pd USE_VLLM_DEFAULTS=1 NUM_REQUESTS="$requests" \
+        STORE_SEGMENT_SIZE="$2" DECODE_STORE_SEGMENT_SIZE="$3" bash "$script_dir/run.sh"
+      printf 'Running %s requests with D contributing zero bytes\n' "$requests"
+      MODE=pd USE_VLLM_DEFAULTS=1 NUM_REQUESTS="$requests" \
+        STORE_SEGMENT_SIZE="$4" DECODE_STORE_SEGMENT_SIZE=0 bash "$script_dir/run.sh"
+    done
+    exit 0 ;;
   --help|-h)
     echo 'Usage: bash scripts/mooncake_experiments/run.sh [--prepare-only|--sync-runtime|--probe-store|--probe-rdma|--inspect-gdr|--diagnose [RUN_DIR]]'
+    echo '--compare-decode-pool P_SIZE_WITH_D D_SIZE P_SIZE_WITHOUT_D runs the 4- and 300-request pairs.'
     echo '--probe-store tests small CPU/GPU buffers with Store, without a model or trace.'
     echo '--probe-rdma builds and runs CUDA perftest in a separate diagnostic container.'
     echo '--inspect-gdr reads host PCIe/ACS, GPU BAR1 and driver information; sudo gives fuller PCI access.'
@@ -77,7 +93,7 @@ if [[ $probe_store == 1 ]]; then
   export RUN_DIR="$RESULT_ROOT/$(date -u +%Y%m%dT%H%M%SZ)-store-probe-$$"
 fi
 variables=(MODE SINGLE_GPU PREFILL_GPUS DECODE_GPUS CONTAINER CONTAINER_REPO
-  MODEL SERVED_MODEL TRACE_PATH NUM_REQUESTS TRACE_OFFSET HASH_BLOCK_TOKENS
+  MODEL SERVED_MODEL USE_VLLM_DEFAULTS TRACE_PATH NUM_REQUESTS TRACE_OFFSET HASH_BLOCK_TOKENS
   TIMESTAMP_MULTIPLIER TIME_SCALE ARRIVAL_MODE REQUEST_RATE MAX_CONCURRENCY
   OUTPUT_TOKENS OVERLONG_POLICY SEED MAX_MODEL_LEN KV_CACHE_GIB
   GPU_MEMORY_UTILIZATION MAX_NUM_SEQS MAX_BATCHED_TOKENS GPU_BUSY_MIB

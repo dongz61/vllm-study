@@ -101,6 +101,7 @@ def report(run):
             "SINGLE_GPU",
             "PREFILL_GPUS",
             "DECODE_GPUS",
+            "USE_VLLM_DEFAULTS",
             "STORE_DEVICE",
             "DECODE_RDMA_DEVICE",
             "MC_TE_FILTERS",

@@ -178,6 +178,61 @@ class WrapperTests(unittest.TestCase):
                     self.assertIn("<--env><DECODE_RDMA_DEVICE>", call)
                     self.assertTrue(call.startswith("<pool=0><nic=mlx5_3>"))
 
+    @unittest.skipUnless(bash_executable(), "Bash is not installed")
+    def test_pool_comparison_runs_long_replays_only_after_both_smoke_runs(self):
+        script = Path(__file__).with_name("run.sh").resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            startup, capture = root / "bash_env.sh", root / "docker_args.txt"
+            trace = root / "trace.jsonl"
+            trace.touch()
+            startup.write_text(
+                "git() { echo fixture-commit; }\n"
+                "docker() {\n"
+                '  if [[ "${1:-}" == inspect && "${2:-}" == -f ]]; then\n'
+                "    echo true\n"
+                '  elif [[ "${@: -1}" == run ]]; then\n'
+                '    [[ " $* " == *" --env USE_VLLM_DEFAULTS "* ]] || return 19\n'
+                '    printf "%s %s %s %s %s\\n" "$MODE" "$USE_VLLM_DEFAULTS" '
+                '"$NUM_REQUESTS" "$STORE_SEGMENT_SIZE" "$DECODE_STORE_SEGMENT_SIZE" '
+                '>> "$DOCKER_CAPTURE"\n'
+                '    if [[ "$MOCK_FAIL" == 1 && "$NUM_REQUESTS" == 4 &&\n'
+                '          "$DECODE_STORE_SEGMENT_SIZE" == 0 ]]; then return 17; fi\n'
+                "  fi\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "BASH_ENV": startup.as_posix(),
+                "DOCKER_CAPTURE": capture.as_posix(),
+                "TRACE_PATH": trace.as_posix(),
+            }
+            env.pop("CONFIG_FILE", None)
+            smoke = ["pd 1 4 80GB 80GB", "pd 1 4 120GB 0"]
+            long = ["pd 1 300 80GB 80GB", "pd 1 300 120GB 0"]
+            for fail, status, expected in (("0", 0, smoke + long), ("1", 17, smoke)):
+                with self.subTest(fail=fail):
+                    capture.write_text("")
+                    result = subprocess.run(
+                        [
+                            bash_executable(),
+                            script.as_posix(),
+                            "--compare-decode-pool",
+                            "80GB",
+                            "80GB",
+                            "120GB",
+                        ],
+                        env={**env, "MOCK_FAIL": fail},
+                        text=True,
+                        capture_output=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(
+                        result.returncode, status, result.stdout + result.stderr
+                    )
+                    self.assertEqual(capture.read_text().splitlines(), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,8 @@ from pathlib import Path
 from diagnose import TRANSPORT_ERRORS, log_excerpt
 from trace_utils import TokenBuilder, percentile, scheduled_offsets, select_rows
 
+STORE_HASH_SEED = "0"
+
 STRINGS = {
     "MODE": "single",
     "SINGLE_GPU": "3",
@@ -31,6 +33,7 @@ STRINGS = {
     "DECODE_GPUS": "4",
     "MODEL": "/models/Qwen3-8B",
     "SERVED_MODEL": "qwen3-8b",
+    "USE_VLLM_DEFAULTS": "0",
     "TRACE_PATH": "",
     "ARRIVAL_MODE": "trace",
     "OVERLONG_POLICY": "skip",
@@ -92,6 +95,7 @@ def settings(environ=None):
             raise ValueError(f"{name} must be finite and positive")
     for name, choices in {
         "MODE": ("single", "pd"),
+        "USE_VLLM_DEFAULTS": ("0", "1"),
         "ARRIVAL_MODE": ("trace", "rate"),
         "OVERLONG_POLICY": ("skip", "error"),
         "STORE_PROTOCOL": ("rdma", "tcp"),
@@ -312,7 +316,7 @@ def connector_config(cfg, engine):
 
 
 def engine_command(cfg, engine):
-    return [
+    command = [
         "/usr/local/bin/vllm",
         "serve",
         cfg["MODEL"],
@@ -322,24 +326,30 @@ def engine_command(cfg, engine):
         str(engine["port"]),
         "--served-model-name",
         cfg["SERVED_MODEL"],
-        "--dtype",
-        "bfloat16",
-        "--max-model-len",
-        str(cfg["MAX_MODEL_LEN"]),
-        "--max-num-seqs",
-        str(cfg["MAX_NUM_SEQS"]),
-        "--max-num-batched-tokens",
-        str(cfg["MAX_BATCHED_TOKENS"]),
-        "--gpu-memory-utilization",
-        str(cfg["GPU_MEMORY_UTILIZATION"]),
-        "--kv-cache-memory-bytes",
-        str(int(cfg["KV_CACHE_GIB"] * 1024**3)),
-        "--enforce-eager",
-        "--compilation-config",
-        '{"mode":0}',
-        "--enable-prefix-caching",
-        "--seed",
-        str(cfg["SEED"]),
+    ]
+    if cfg["USE_VLLM_DEFAULTS"] == "0":
+        command += [
+            "--dtype",
+            "bfloat16",
+            "--max-model-len",
+            str(cfg["MAX_MODEL_LEN"]),
+            "--max-num-seqs",
+            str(cfg["MAX_NUM_SEQS"]),
+            "--max-num-batched-tokens",
+            str(cfg["MAX_BATCHED_TOKENS"]),
+            "--gpu-memory-utilization",
+            str(cfg["GPU_MEMORY_UTILIZATION"]),
+            "--kv-cache-memory-bytes",
+            str(int(cfg["KV_CACHE_GIB"] * 1024**3)),
+            "--enforce-eager",
+            "--compilation-config",
+            '{"mode":0}',
+            "--enable-prefix-caching",
+            "--seed",
+            str(cfg["SEED"]),
+        ]
+    return [
+        *command,
         "--kv-transfer-config",
         json.dumps(connector_config(cfg, engine)),
     ]
@@ -998,6 +1008,7 @@ async def experiment(cfg):
     for name in ("vllm", "torch", "mooncake-transfer-engine", "httpx", "transformers"):
         versions[name] = importlib.metadata.version(name)
     versions["interpreter"] = sys.executable
+    versions["python_hash_seed"] = STORE_HASH_SEED
     runtime = Path(importlib.util.find_spec("vllm").origin).parent
     versions["runtime_vllm_path"] = str(runtime)
     versions["multi_connector_sha256"] = hashlib.sha256(
@@ -1037,6 +1048,7 @@ async def experiment(cfg):
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONHASHSEED": STORE_HASH_SEED,
         "VLLM_HOST_IP": cfg["HOST_IP"],
         "MOONCAKE_REQUESTER_LOCAL_HOSTNAME": cfg["HOST_IP"],
         "MOONCAKE_CONFIG_PATH": str(run / "mooncake.json"),

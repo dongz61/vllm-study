@@ -21,6 +21,7 @@ from runner import (
     check_master_options,
     check_tcp_ports,
     connector_config,
+    engine_command,
     engine_plan,
     master_command,
     pd_completion,
@@ -136,6 +137,31 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([engine["gpu"] for engine in single], ["3"])
         pd, _ = engine_plan(settings({"MODE": "pd"}))
         self.assertEqual([engine["gpu"] for engine in pd], ["3", "4"])
+
+    def test_vllm_defaults_pass_only_model_routing_and_connector_args(self):
+        cfg = settings({"MODE": "pd", "USE_VLLM_DEFAULTS": "1"})
+        engines, _ = engine_plan(cfg)
+        for engine in engines:
+            command = engine_command(cfg, engine)
+            self.assertEqual(
+                command[:-2],
+                [
+                    "/usr/local/bin/vllm",
+                    "serve",
+                    cfg["MODEL"],
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(engine["port"]),
+                    "--served-model-name",
+                    cfg["SERVED_MODEL"],
+                ],
+            )
+            self.assertEqual(command[-2], "--kv-transfer-config")
+            self.assertEqual(json.loads(command[-1]), connector_config(cfg, engine))
+        legacy_command = engine_command(settings({"MODE": "pd"}), engines[0])
+        self.assertIn("--enforce-eager", legacy_command)
+        self.assertIn("--kv-cache-memory-bytes", legacy_command)
 
     def test_2p1d_routes_have_unique_ports_and_child_roles(self):
         cfg = settings({"MODE": "pd", "PREFILL_GPUS": "1,2", "DECODE_GPUS": "3"})

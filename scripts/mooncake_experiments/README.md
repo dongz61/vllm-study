@@ -199,6 +199,33 @@ run_pd_pool 18GB 0 && run_pd_pool 12GB 12GB &&
   DECODE_RDMA_DEVICE=mlx5_3 run_pd_pool 12GB 12GB
 ```
 
+### 用 vLLM 默认推理参数跑两组 4 条和两组 300 条
+
+`USE_VLLM_DEFAULTS=1` 让 vLLM 自行决定 dtype、模型长度、GPU KV 容量、调度上限、
+编译、CUDA Graph、prefix caching 和引擎随机种子。脚本传入模型、服务地址和名称、
+KV Connector 配置。`MAX_MODEL_LEN` 和 `SEED` 仍用于 trace 选样和构造输入 token。
+脚本给所有 Store 实例设置 `PYTHONHASHSEED=0`，让不同进程使用一致的 prefix 块哈希，
+并在 `versions.json` 记录该值。
+
+`--compare-decode-pool` 使用此模式，依次跑 D 入池和 D 不入池的 4 条试验。两轮通过后，
+再按相同顺序各跑 300 条。三个容量参数依次为入池时每个 P、入池时每个 D、以及不入池时
+每个 P 的 CPU 内存段大小。下面两组的总池均为 240 GiB。
+
+```bash
+GPU_BUSY_MIB=1536 PREFILL_GPUS=0,4 DECODE_GPUS=5 \
+  PD_PROTOCOL=rdma STORE_PROTOCOL=rdma \
+  STORE_DEVICE=mlx5_2 MC_TE_FILTERS=mlx5_2 DECODE_RDMA_DEVICE=mlx5_3 \
+  WITH_NVIDIA_PEERMEM=0 TRACE_OFFSET=0 OUTPUT_TOKENS=0 \
+  ARRIVAL_MODE=rate REQUEST_RATE=2 MAX_CONCURRENCY=4 \
+  STARTUP_TIMEOUT=1200 BENCHMARK_TIMEOUT=3600 \
+  MASTER_PORT=50161 MASTER_METRICS_PORT=19003 \
+  API_BASE_PORT=18180 BOOTSTRAP_BASE_PORT=19180 \
+  bash scripts/mooncake_experiments/run.sh --compare-decode-pool 80GB 80GB 120GB
+```
+
+每轮会保存独立的结果目录。比较两份 300 条结果时，检查请求数、trace SHA256、
+Store 失败键数和传输错误，再读取 `summary.json` 的输出 token 吞吐和请求吞吐。
+
 ## 结果与判断
 
 ### 独立检查 CPU/GPU Store 缓冲区
